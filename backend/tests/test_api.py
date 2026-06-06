@@ -122,3 +122,42 @@ def test_upload_rewrite_result_segment_edit_and_export_flow(monkeypatch):
     )
     exported_doc = DocxDocument(BytesIO(export.content))
     assert "用户手动编辑后的文本" in [paragraph.text for paragraph in exported_doc.paragraphs]
+
+
+def test_delete_document_removes_document_and_related_tasks(monkeypatch):
+    monkeypatch.setenv("REWRITE_PROVIDER", "mock")
+    client = TestClient(app)
+
+    upload = client.post(
+        "/api/upload",
+        files={
+            "file": (
+                "paper.docx",
+                _sample_upload(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload.status_code == 200
+    doc_id = upload.json()["doc_id"]
+
+    rewrite = client.post(
+        "/api/rewrite",
+        json={
+            "doc_id": doc_id,
+            "language": "zh",
+            "strength": "standard",
+            "protected_seg_ids": [],
+        },
+    )
+    assert rewrite.status_code == 200
+    task_id = rewrite.json()["task_id"]
+    assert client.get(f"/api/result/{doc_id}").status_code == 200
+    assert client.get(f"/api/tasks/{task_id}").status_code == 200
+
+    deleted = client.delete(f"/api/documents/{doc_id}")
+
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted": True, "doc_id": doc_id, "tasks_deleted": 1}
+    assert client.get(f"/api/result/{doc_id}").status_code == 404
+    assert client.get(f"/api/tasks/{task_id}").status_code == 404

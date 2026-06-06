@@ -12,7 +12,7 @@ from app.services.cleanup import cleanup_expired_items
 from app.services.parser import parse_document
 from app.services.rebuilder import DOCX_MEDIA_TYPE, build_docx, build_txt
 from app.services.segmenter import split_document_segments
-from app.services.store import DOCUMENTS, TASKS
+from app.services.store import DOCUMENTS, TASKS, delete_document_and_tasks
 from app.services.task_runner import run_rewrite_task
 
 router = APIRouter(prefix="/api")
@@ -115,6 +115,14 @@ async def get_result(doc_id: str):
     if not document:
         raise HTTPException(status_code=404, detail="Document not found.")
     return document
+
+
+@router.delete("/documents/{doc_id}")
+async def delete_document(doc_id: str):
+    deleted, tasks_deleted = delete_document_and_tasks(doc_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"deleted": True, "doc_id": doc_id, "tasks_deleted": tasks_deleted}
 
 
 @router.post("/segments/{doc_id}/{seg_id}")
