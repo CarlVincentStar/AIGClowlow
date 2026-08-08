@@ -30,7 +30,7 @@ humanize-academic-zh/
     └── vip-redundancy.md             维普"冗余化"专项策略（≤ 200 行，默认关闭）
 ```
 
-总字数预算：核心两文件 ≤ 1200 行，references/ 加起来 ≤ 2750 行，整包 ≈ 4150 行（与 `humanizer-zh-academic-main` 全套 414+554+references 总量同量级，不臃肿）。
+总字数预算：核心两文件 ≤ 1200 行，references/ 加起来 ≤ 2750 行，整包 ≈ 4150 行（与 `skills/humanizer-zh-academic-main` 全套 414+554+references 总量同量级，不臃肿）。
 
 ---
 
@@ -70,7 +70,7 @@ allowed-tools:
 
 ### § 1 适用场景与边界声明（≤ 30 行）
 
-短开场：学术诚信优先于检测率的红线声明（开头第一段）；适用 vs. 不适用四象限表；与 `44-matsuikentaro1-humanizer_academic` 的协同关系（双语论文场景）。
+短开场：学术诚信优先于检测率的红线声明（开头第一段）；适用 vs. 不适用四象限表；与 `skills/44-matsuikentaro1-humanizer_academic` 的协同关系（双语论文场景）。
 
 ### § 2 核心理念（≤ 40 行）
 
@@ -93,7 +93,7 @@ allowed-tools:
 
 ### § 4 收到文本后的默认行为（≤ 25 行）
 
-借自 `humanizer-zh-academic-main`：除非用户明确说"直接改写"，否则先输出风险报告 → 等用户确认 → 再改写。文本 ≤ 300 字直接改。
+借自 `skills/humanizer-zh-academic-main`：除非用户明确说"直接改写"，否则先输出风险报告 → 等用户确认 → 再改写。文本 ≤ 300 字直接改。
 
 ### § 5 文体标定与语域档（≤ 35 行）
 
@@ -193,7 +193,7 @@ rewrite 模式的四节固定结构（定位报告 / 改写正文 / 改动说明
 | 行数预算 | ≤ 400 |
 | 加载触发 | 用户给出章节标签或全文论文输入时自动加载 |
 | 内容结构 | 12 章节 × 4 维度（AI 典型症状 / 改写红线 / 保留要素 / 骨架模板）+ 改写优先级排序表 |
-| 来源 | 直接采用 `48-copaper-ai-chinese-de-aigc/references/academic-sections.md` 的骨架 + 蒸馏后补充 |
+| 来源 | 直接采用 `skills/48-copaper-ai-chinese-de-aigc/references/academic-sections.md` 的骨架 + 蒸馏后补充 |
 
 ### 3.3 `examples.md` — 18 组改写前后案例
 
@@ -202,7 +202,7 @@ rewrite 模式的四节固定结构（定位报告 / 改写正文 / 改动说明
 | 行数预算 | ≤ 600 |
 | 加载触发 | 用户明确说"给我例子"或 LLM 自评时需要参考时 |
 | 内容结构 | 12 章节各 1-2 组案例（共 18 组），每组：原文 / 改写后 / 命中模式编号 / 修复点逐条说明 |
-| 来源 | 直接采用 `48-copaper` 的 12 组 + 从 `humanizer-zh-academic-main` 增补 6 组 |
+| 来源 | 直接采用 `48-copaper` 的 12 组 + 从 `skills/humanizer-zh-academic-main` 增补 6 组 |
 
 ### 3.4 `scoring.md` — 六维评分量表细则
 
@@ -211,7 +211,7 @@ rewrite 模式的四节固定结构（定位报告 / 改写正文 / 改动说明
 | 行数预算 | ≤ 300 |
 | 加载触发 | Step 4 自评阶段自动加载 |
 | 内容结构 | 6 维度每维 × 4 档评分标准（1-3/4-6/7-8/9-10）+ 计算方法 + 评级表 + 快速自测模板 |
-| 来源 | 融合 48:scoring.md 的 5 维 + humanizer-zh-academic-main 的抗检测性维度 |
+| 来源 | 融合 48:scoring.md 的 5 维 + skills/humanizer-zh-academic-main 的抗检测性维度 |
 
 ### 3.5 `detector-mapping.md` — 检测器敏感模式映射
 
@@ -239,7 +239,7 @@ rewrite 模式的四节固定结构（定位报告 / 改写正文 / 改动说明
 | 行数预算 | ≤ 200 |
 | 加载触发 | 用户显式输入"启用维普冗余化"或 detector=维普 且首轮检测未通过时 |
 | 内容结构 | 5 条冗余化规则（动词短语扩展 / 加结构助词 / 括号整合 / 把字句 / 条件口语化）+ 禁用项（不过度口语化、不第一人称、不超字数）+ 与默认策略的切换边界 |
-| 来源 | `humanize-cn/维普降AI.md` + `humanize-cn/降AI率.md` 蒸馏 |
+| 来源 | `skills/humanize-cn/维普降AI.md` + `skills/humanize-cn/降AI率.md` 蒸馏 |
 | **重要** | 文件开头显式声明"这套策略与默认学术克制策略冲突，仅维普单一场景下首轮不达标后启用" |
 
 ---

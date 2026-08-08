@@ -1,10 +1,31 @@
 // 上传页（C-02）：拖拽/选择文件 → 选语言 + 改写强度 + 保护区 → 调用 /api/upload + /api/rewrite。
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import { api } from "../api";
+import { isActiveTaskConflict } from "../api/client";
+import { ApiSettingsPanel } from "../components/ApiSettingsPanel";
+import { DiagnosticsPanel } from "../components/DiagnosticsPanel";
 import { FileDropzone } from "../components/FileDropzone";
+import { HistoryPanel } from "../components/HistoryPanel";
+import { PresetSelector } from "../components/PresetSelector";
+import { StyleControlsPanel } from "../components/StyleControlsPanel";
+import { TermProtectionInput, parseTerms } from "../components/TermProtectionInput";
+import { Badge, Button, Panel, SectionHeader, cx } from "../components/ui";
 import { LANGUAGE_OPTIONS, SEGMENT_TYPE_LABEL, STRENGTH_OPTIONS } from "../api/labels";
-import type { Language, Segment, Strength, UploadResponse } from "../types";
+import { parseProtectedIdSet } from "../api/segmentRules";
+import type {
+  ChangeDensity,
+  DocumentDiagnostics,
+  HistoryItem,
+  Language,
+  RewritePreset,
+  Segment,
+  Strength,
+  StyleProfile,
+  UploadResponse,
+  UsageSnapshot,
+} from "../types";
 import type { RewriteConfig } from "../App";
 
 interface Props {
@@ -15,11 +36,38 @@ export function UploadPage({ onStarted }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [language, setLanguage] = useState<Language>("zh");
   const [strength, setStrength] = useState<Strength>("standard");
+  const [preset, setPreset] = useState<RewritePreset>("scientific_paper");
+  const [termInput, setTermInput] = useState("");
+  const [styleProfile, setStyleProfile] = useState<StyleProfile>("academic_natural");
+  const [changeDensity, setChangeDensity] = useState<ChangeDensity>("balanced");
+  const [styleSample, setStyleSample] = useState("");
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const [upload, setUpload] = useState<UploadResponse | null>(null);
   const [segments, setSegments] = useState<Segment[]>([]);
   const [protectedIds, setProtectedIds] = useState<Set<number>>(new Set());
+  // 解析期已判定保护的段（标题/公式/参考文献等）：后端只增不减保护标记，
+  // 取消勾选不会生效，因此 UI 将这些复选框禁用，避免给出虚假的可取消预期。
+  const [parseProtectedIds, setParseProtectedIds] = useState<Set<number>>(new Set());
+  const [diagnostics, setDiagnostics] = useState<DocumentDiagnostics | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // 最近任务与用量（v1.7）：接口失败时静默隐藏，不阻断主流程。
+  async function loadHistoryUsage() {
+    try {
+      const [historyResp, usageResp] = await Promise.all([api.getHistory(), api.getUsage()]);
+      setHistory(historyResp.items);
+      setUsage(usageResp);
+    } catch {
+      setHistory([]);
+      setUsage(null);
+    }
+  }
+
+  useEffect(() => {
+    void loadHistoryUsage();
+  }, []);
 
   async function handleUpload() {
     if (!file) return;
@@ -33,10 +81,24 @@ export function UploadPage({ onStarted }: Props) {
       try {
         const doc = await api.getResult(resp.doc_id);
         setSegments(doc.segments);
-        setProtectedIds(new Set(doc.segments.filter((s) => s.protected).map((s) => s.seg_id)));
+        const parseProtected = parseProtectedIdSet(doc.segments);
+        setProtectedIds(new Set(parseProtected));
+        setParseProtectedIds(parseProtected);
       } catch {
+        // 段落拉取失败：必须同时清空 protectedIds，否则上一份文档的保护段 ID
+        // 会被原样发给新文档的 /api/rewrite，错误保护新文档的同序号段落。
         setSegments([]);
+        setProtectedIds(new Set());
+        setParseProtectedIds(new Set());
       }
+      // 运行前诊断（v1.3）：失败不阻断改写流程，仅不展示诊断面板。
+      try {
+        setDiagnostics(await api.getDiagnostics(resp.doc_id));
+      } catch {
+        setDiagnostics(null);
+      }
+      // 上传后刷新最近任务/用量。
+      void loadHistoryUsage();
     } catch (e) {
       setError(e instanceof Error ? e.message : "上传失败");
     } finally {
@@ -45,6 +107,7 @@ export function UploadPage({ onStarted }: Props) {
   }
 
   function toggleProtected(segId: number) {
+    if (parseProtectedIds.has(segId)) return; // 解析期保护段不可取消
     setProtectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(segId)) next.delete(segId);
@@ -59,138 +122,262 @@ export function UploadPage({ onStarted }: Props) {
     setError(null);
     try {
       const protected_seg_ids = [...protectedIds];
+      const protected_terms = parseTerms(termInput);
+      const style_sample = styleProfile === "custom" ? styleSample.trim() : "";
       const { task_id } = await api.rewrite({
         doc_id: upload.doc_id,
         language,
         strength,
         protected_seg_ids,
+        preset,
+        protected_terms,
+        style_profile: styleProfile,
+        change_density: changeDensity,
+        style_sample: style_sample || null,
       });
-      onStarted(upload, { language, strength, protectedSegIds: protected_seg_ids }, task_id);
+      onStarted(
+        upload,
+        {
+          language,
+          strength,
+          protectedSegIds: protected_seg_ids,
+          preset,
+          protectedTerms: protected_terms,
+          styleProfile,
+          changeDensity,
+          styleSampleConfigured: Boolean(style_sample),
+        },
+        task_id,
+      );
     } catch (e) {
-      setError(e instanceof Error ? e.message : "启动改写失败");
+      setError(
+        isActiveTaskConflict(e)
+          ? "当前文档已有任务处理中，请等待任务完成后再开始改写。"
+          : e instanceof Error
+            ? e.message
+            : "启动改写失败",
+      );
       setBusy(false);
     }
   }
 
   return (
-    <div className="space-y-6">
-      <section className="space-y-3">
-        <h2 className="text-base font-semibold text-slate-800">第一步 · 上传文档</h2>
-        <FileDropzone file={file} onSelect={(f) => {
-          setFile(f);
-          setUpload(null);
-          setSegments([]);
-        }} />
-        {file && !upload && (
-          <button
-            onClick={handleUpload}
-            disabled={busy}
-            className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-50"
-          >
-            {busy ? "解析中…" : "上传并解析"}
-          </button>
-        )}
-        {upload && (
-          <p className="text-sm text-green-700">
-            ✓ 已解析「{upload.filename}」，共 {upload.segment_count} 段，识别语言：
-            {upload.language_guess === "zh" ? "中文" : "English"}
-          </p>
-        )}
-      </section>
+    <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_390px]">
+      <div className="space-y-5">
+        <ApiSettingsPanel />
 
-      {upload && (
-        <>
-          <section className="space-y-3">
-            <h2 className="text-base font-semibold text-slate-800">第二步 · 语言</h2>
-            <div className="grid grid-cols-2 gap-3">
-              {LANGUAGE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.value}
-                  onClick={() => setLanguage(opt.value)}
-                  className={`rounded-xl border p-4 text-left transition ${
-                    language === opt.value
-                      ? "border-brand-500 bg-brand-50"
-                      : "border-slate-200 bg-white hover:border-brand-300"
-                  }`}
-                >
-                  <div className="font-medium text-slate-800">{opt.title}</div>
-                  <div className="text-xs text-slate-500">{opt.desc}</div>
-                </button>
-              ))}
-            </div>
-          </section>
+        <HistoryPanel items={history} usage={usage} />
 
-          <section className="space-y-3">
-            <h2 className="text-base font-semibold text-slate-800">第三步 · 改写强度</h2>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              {STRENGTH_OPTIONS.map((opt) => (
-                <button
-                  key={opt.value}
-                  onClick={() => setStrength(opt.value)}
-                  className={`rounded-xl border p-4 text-left transition ${
-                    strength === opt.value
-                      ? "border-brand-500 bg-brand-50"
-                      : "border-slate-200 bg-white hover:border-brand-300"
-                  }`}
-                >
-                  <div className="font-medium text-slate-800">{opt.title}</div>
-                  <div className="mt-1 text-xs text-slate-500">{opt.desc}</div>
-                </button>
-              ))}
-            </div>
-          </section>
-
-          {segments.length > 0 && (
-            <section className="space-y-3">
-              <h2 className="text-base font-semibold text-slate-800">
-                第四步 · 保护区设置（可选）
-              </h2>
-              <p className="text-xs text-slate-500">
-                勾选的段落将<strong>不被改写</strong>，与原文逐字一致。参考文献、公式、代码块等默认已勾选。
-              </p>
-              <div className="max-h-72 space-y-2 overflow-y-auto rounded-xl border border-slate-200 bg-white p-3">
-                {segments.map((seg) => (
-                  <label
-                    key={seg.seg_id}
-                    className="flex cursor-pointer items-start gap-3 rounded-lg p-2 hover:bg-slate-50"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={protectedIds.has(seg.seg_id)}
-                      onChange={() => toggleProtected(seg.seg_id)}
-                      className="mt-1"
-                    />
-                    <span className="text-sm text-slate-600">
-                      <span className="mr-2 rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-500">
-                        {SEGMENT_TYPE_LABEL[seg.type] ?? seg.type}
-                      </span>
-                      {seg.text.length > 80 ? seg.text.slice(0, 80) + "…" : seg.text}
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </section>
+        <Panel className="space-y-4">
+          <SectionHeader
+            eyebrow="第一步"
+            title="上传文档"
+            action={
+              upload && (
+                <Badge tone="success">
+                  已解析 {upload.segment_count} 段
+                </Badge>
+              )
+            }
+          />
+          <FileDropzone
+            file={file}
+            onSelect={(f) => {
+              // 换文件即作废上一份文档的全部段级状态（含保护段勾选），
+              // 避免旧 protectedIds 泄漏到新文档的改写请求里。
+              setFile(f);
+              setUpload(null);
+              setSegments([]);
+              setProtectedIds(new Set());
+              setParseProtectedIds(new Set());
+              setDiagnostics(null);
+              setError(null);
+            }}
+          />
+          {file && !upload && (
+            <Button tone="brand" variant="solid" onClick={handleUpload} disabled={busy}>
+              {busy ? "解析中…" : "上传并解析"}
+            </Button>
           )}
+          {upload && (
+            <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+              ✓ 已解析「{upload.filename}」，共 {upload.segment_count} 段，识别语言：
+              {upload.language_guess === "zh" ? "中文" : "English"}
+            </p>
+          )}
+        </Panel>
 
-          <div className="flex items-center gap-3 pt-2">
-            <button
-              onClick={handleStart}
-              disabled={busy}
-              className="rounded-lg bg-brand-600 px-6 py-2.5 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-50"
-            >
-              {busy ? "启动中…" : "开始改写"}
-            </button>
-            <span className="text-xs text-slate-400">
-              已保护 {protectedIds.size} 段 · 强度：
-              {STRENGTH_OPTIONS.find((s) => s.value === strength)?.title}
-            </span>
-          </div>
-        </>
-      )}
+        {diagnostics && (
+          <DiagnosticsPanel diagnostics={diagnostics} onUseRecommended={setStrength} />
+        )}
+      </div>
 
-      {error && (
-        <p className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>
-      )}
+      <aside className="space-y-5 lg:sticky lg:top-24 lg:max-h-[calc(100vh-7rem)] lg:self-start lg:overflow-y-auto lg:pr-1">
+        {upload ? (
+          <>
+            <Panel className="space-y-5">
+              <div className="space-y-2">
+                <RailLabel step="第二步">语言</RailLabel>
+                <div className="grid grid-cols-2 gap-2">
+                  {LANGUAGE_OPTIONS.map((opt) => (
+                    <OptionTile
+                      key={opt.value}
+                      selected={language === opt.value}
+                      title={opt.title}
+                      desc={opt.desc}
+                      onClick={() => setLanguage(opt.value)}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <RailLabel step="第三步">改写强度</RailLabel>
+                <div className="grid grid-cols-1 gap-2">
+                  {STRENGTH_OPTIONS.map((opt) => (
+                    <OptionTile
+                      key={opt.value}
+                      selected={strength === opt.value}
+                      title={opt.title}
+                      desc={opt.desc}
+                      onClick={() => setStrength(opt.value)}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <RailLabel step="第四步">场景预设</RailLabel>
+                <PresetSelector value={preset} onChange={setPreset} />
+              </div>
+
+              <div className="space-y-2">
+                <RailLabel step="第五步">术语保护（可选）</RailLabel>
+                <TermProtectionInput value={termInput} onChange={setTermInput} />
+              </div>
+
+              <div className="space-y-2">
+                <RailLabel step="第六步">表达风格</RailLabel>
+                <StyleControlsPanel
+                  styleProfile={styleProfile}
+                  changeDensity={changeDensity}
+                  styleSample={styleSample}
+                  onStyleProfileChange={setStyleProfile}
+                  onChangeDensityChange={setChangeDensity}
+                  onStyleSampleChange={setStyleSample}
+                />
+              </div>
+            </Panel>
+
+            {segments.length > 0 && (
+              <Panel className="space-y-3">
+                <RailLabel step="第七步">保护区（可选）</RailLabel>
+                <p className="text-xs leading-5 text-slate-500">
+                  勾选的段落将<strong>不被改写</strong>，与原文逐字一致。标题、参考文献、公式、代码块等已自动保护（不可取消）。
+                </p>
+                <div className="max-h-72 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/60 p-2">
+                  {segments.map((seg) => {
+                    const lockedParse = parseProtectedIds.has(seg.seg_id);
+                    return (
+                      <label
+                        key={seg.seg_id}
+                        className={cx(
+                          "flex items-start gap-2.5 rounded-lg p-2 transition",
+                          lockedParse ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-white",
+                        )}
+                        title={
+                          lockedParse
+                            ? "该段在解析时已被自动保护（标题/公式/参考文献等），不可取消"
+                            : undefined
+                        }
+                      >
+                        <input
+                          type="checkbox"
+                          checked={protectedIds.has(seg.seg_id)}
+                          disabled={lockedParse}
+                          onChange={() => toggleProtected(seg.seg_id)}
+                          className="mt-1"
+                        />
+                        <span className="min-w-0 text-sm text-slate-600">
+                          <Badge tone="neutral" className="mr-1.5 align-middle">
+                            {SEGMENT_TYPE_LABEL[seg.type] ?? seg.type}
+                          </Badge>
+                          {seg.text.length > 80 ? seg.text.slice(0, 80) + "…" : seg.text}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </Panel>
+            )}
+
+            <Panel className="space-y-3">
+              <Button
+                tone="brand"
+                variant="solid"
+                size="lg"
+                onClick={handleStart}
+                disabled={busy}
+                className="w-full"
+              >
+                {busy ? "启动中…" : "开始改写"}
+              </Button>
+              <p className="text-center text-xs text-slate-500">
+                已保护 {protectedIds.size} 段 · 强度：
+                {STRENGTH_OPTIONS.find((s) => s.value === strength)?.title}
+              </p>
+            </Panel>
+          </>
+        ) : (
+          <Panel subtle className="text-center">
+            <p className="text-sm font-medium text-slate-600">先上传并解析文档</p>
+            <p className="mt-1 text-xs leading-5 text-slate-500">
+              解析完成后，这里会出现语言、强度、场景预设、术语保护与保护区设置。
+            </p>
+          </Panel>
+        )}
+
+        {error && (
+          <p className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</p>
+        )}
+      </aside>
     </div>
+  );
+}
+
+function RailLabel({ step, children }: { step: string; children: ReactNode }) {
+  return (
+    <div className="flex items-baseline gap-2">
+      <span className="text-xs font-semibold uppercase tracking-wide text-brand-600">{step}</span>
+      <span className="text-sm font-semibold text-slate-800">{children}</span>
+    </div>
+  );
+}
+
+function OptionTile({
+  selected,
+  title,
+  desc,
+  onClick,
+}: {
+  selected: boolean;
+  title: string;
+  desc: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cx(
+        "rounded-lg border p-3 text-left transition",
+        selected
+          ? "border-brand-300 bg-brand-50 shadow-sm ring-2 ring-brand-100"
+          : "border-slate-200 bg-white hover:border-brand-200 hover:bg-brand-50/30",
+      )}
+    >
+      <div className="text-sm font-medium text-slate-800">{title}</div>
+      <div className="mt-0.5 text-xs leading-5 text-slate-500">{desc}</div>
+    </button>
   );
 }

@@ -2,6 +2,27 @@ from app.models.document import Document, Placeholder, Segment
 from app.services.segmenter import split_document_segments, split_long_segments
 
 
+def test_split_document_segments_preserves_source_ref_for_docx_export_merge():
+    document = Document(
+        doc_id="doc-1",
+        filename="paper.docx",
+        segments=[
+            Segment(
+                seg_id=0,
+                type="paragraph",
+                level=None,
+                text="第一句很长。第二句也很长。第三句继续补充。",
+                source_ref="p:0",
+            )
+        ],
+    )
+
+    split_document_segments(document, max_chars=8)
+
+    assert len(document.segments) > 1
+    assert {segment.source_ref for segment in document.segments} == {"p:0"}
+
+
 def test_split_long_segments_keeps_order_and_max_chars():
     original = Segment(
         seg_id=0,

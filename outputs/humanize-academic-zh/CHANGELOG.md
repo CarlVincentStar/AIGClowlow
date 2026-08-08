@@ -8,9 +8,9 @@
 
 ### Added · 从 49-voidborne HC3 校准蒸馏补充统计层信号（解决"段内仍均匀"的最强漏判）
 
-诊断：v1.2 加了整体句长 CV 和段长 CV，但回看 `49-voidborne-d-humanize-chinese` 的 HC3-Chinese Cohen's d 校准发现，**最强单信号是"段内句长 CV"（d=2.08），比整体句长 CV（d=1.22）还强**，而现有 skill 完全没覆盖。AI 的真正指纹是"每个段落内部句子一样长"——整体 CV 可能被段间差异撑得看着正常，段内却平得像机器。测试样本印证：改写后整体句长 CV 0.47、段内句长 CV 仅 0.384，后者才是知网没降下来的真正短板。
+诊断：v1.2 加了整体句长 CV 和段长 CV，但回看 `skills/49-voidborne-d-humanize-chinese` 的 HC3-Chinese Cohen's d 校准发现，**最强单信号是"段内句长 CV"（d=2.08），比整体句长 CV（d=1.22）还强**，而现有 skill 完全没覆盖。AI 的真正指纹是"每个段落内部句子一样长"——整体 CV 可能被段间差异撑得看着正常，段内却平得像机器。测试样本印证：改写后整体句长 CV 0.47、段内句长 CV 仅 0.384，后者才是知网没降下来的真正短板。
 
-- **新增 `references/statistical-signals.md`**：蒸馏 HC3 完整信号集（段内句长 CV d=2.08、段长 CV d=1.49、整体句长 CV d=1.22、短句<10字 d=1.21、跨段 trigram 重复 d=1.13、逗号密度 d=0.47、GLTR），含效应量排序、构造手法、一页速查达标清单。来源：`49-voidborne` HC3 基准 + `48-copaper` 节奏维度 + `humanizer-zh-academic-main` 段内节奏检查表。
+- **新增 `references/statistical-signals.md`**：蒸馏 HC3 完整信号集（段内句长 CV d=2.08、段长 CV d=1.49、整体句长 CV d=1.22、短句<10字 d=1.21、跨段 trigram 重复 d=1.13、逗号密度 d=0.47、GLTR），含效应量排序、构造手法、一页速查达标清单。来源：`49-voidborne` HC3 基准 + `48-copaper` 节奏维度 + `skills/humanizer-zh-academic-main` 段内节奏检查表。
 - **metrics.py 升级**：新增「段内句长 CV」（最强信号，评分权重最高）、「跨段 trigram 重复」、「短句占比(<10字)」、「逗号密度」四项；评分函数把段内 CV 置于整体 CV 之上。
 - **§ 8 杠杆一升级**：量化目标表头条加入「段内句长 CV ≥ 0.55」并标注为最强信号，新增"整体 CV 达标 ≠ 段内 CV 达标"提示框；杠杆三补「跨段 trigram 重复 < 0.12」。
 - **接线**：§ 9 自检第 1 条、§ 14 step 11、detector-mapping「知网专项」全部把段内句长 CV 列为第一优先并指向 `statistical-signals.md`。

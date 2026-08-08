@@ -1,6 +1,7 @@
 // 拖拽 / 点击选择文件（C-02）。支持 .docx / .pdf / .txt，单文件 ≤ 20MB（F-01）。
 
 import { useRef, useState } from "react";
+import { Badge, cx } from "./ui";
 
 const MAX_SIZE = 20 * 1024 * 1024;
 const ACCEPT = ".docx,.pdf,.txt";
@@ -9,6 +10,11 @@ const ACCEPT_RE = /\.(docx|pdf|txt)$/i;
 interface Props {
   file: File | null;
   onSelect: (file: File | null) => void;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
 export function FileDropzone({ file, onSelect }: Props) {
@@ -51,9 +57,12 @@ export function FileDropzone({ file, onSelect }: Props) {
           setDragOver(false);
           pick(e.dataTransfer.files?.[0]);
         }}
-        className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-12 text-center transition ${
-          dragOver ? "border-brand-500 bg-brand-50" : "border-slate-300 bg-white hover:border-brand-400"
-        }`}
+        className={cx(
+          "flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-10 text-center transition",
+          dragOver
+            ? "border-brand-500 bg-brand-50"
+            : "border-slate-300 bg-white hover:border-brand-400 hover:bg-brand-50/30",
+        )}
       >
         <input
           ref={inputRef}
@@ -62,19 +71,36 @@ export function FileDropzone({ file, onSelect }: Props) {
           className="hidden"
           onChange={(e) => pick(e.target.files?.[0])}
         />
+        <span
+          aria-hidden
+          className={cx(
+            "flex h-12 w-12 items-center justify-center rounded-xl text-xl transition",
+            file ? "bg-brand-50 text-brand-600" : "bg-slate-100 text-slate-400",
+          )}
+        >
+          {file ? "✓" : "⬆"}
+        </span>
         {file ? (
           <>
-            <p className="text-base font-medium text-slate-800">{file.name}</p>
-            <p className="mt-1 text-sm text-slate-500">{(file.size / 1024).toFixed(1)} KB · 点击可重新选择</p>
+            <p className="mt-3 max-w-full truncate text-sm font-medium text-slate-800">{file.name}</p>
+            <p className="mt-1 text-xs text-slate-500">{formatSize(file.size)} · 点击可重新选择</p>
           </>
         ) : (
           <>
-            <p className="text-base font-medium text-slate-700">拖拽文件到此处，或点击选择</p>
-            <p className="mt-1 text-sm text-slate-500">支持 .docx / .pdf / .txt，单文件 ≤ 20MB</p>
+            <p className="mt-3 text-sm font-medium text-slate-700">拖拽文件到此处，或点击选择</p>
+            <p className="mt-1 text-xs text-slate-500">单文件 ≤ 20MB</p>
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
+              <Badge tone="neutral">.docx</Badge>
+              <Badge tone="neutral">.pdf</Badge>
+              <Badge tone="neutral">.txt</Badge>
+            </div>
           </>
         )}
       </div>
-      {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
+      <p className="mt-2 text-xs leading-5 text-slate-500">
+        文件上传后会在本机内存中临时保留 1 小时；到期后可能被删除，也可随时主动删除。
+      </p>
+      {error && <p className="mt-2 text-sm text-rose-600">{error}</p>}
     </div>
   );
 }

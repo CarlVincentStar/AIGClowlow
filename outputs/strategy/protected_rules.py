@@ -81,7 +81,6 @@ class ProtectionClassifier:
         # 中文参考文献格式
         r'^\s*\[\d+\]',                          # [1] 开头
         r'^\s*[①②③④⑤⑥⑦⑧⑨⑩]\s',             # 带圈数字
-        r'^\s*\d+[\.\、]',                        # 1. / 1、
         # 英文参考文献格式
         r'^\s*[A-Z][a-z]+,\s+[A-Z]\.',           # Smith, J.
         r'^\s*[A-Z][a-z]+,\s+[A-Z][a-z]+\s',     # Smith, John
@@ -90,6 +89,34 @@ class ProtectionClassifier:
         r'ISBN\s*[\d\-X]+',                       # ISBN
         r'arXiv\s*:\s*\S+',                       # arXiv
     ]
+
+    # 编号参考文献条目（如 "1. 张三. 某研究[J]. 2020." / "1. Smith, J. ..."）。
+    # v1.0 修正：编号本身不是证据 —— 必须同时满足
+    #   (a) 作者标记：编号后紧跟中文姓名(2-4字)+句读/逗号，或英文 "Surname, I."
+    #   (b) 文献学标记：[J]/[M]/[D]/[C] 等文献类型号、doi/DOI、四位年份、
+    #       出版社、Journal、Vol. 之一出现在该段中
+    # 旧规则的"中文名,中文名"分支会把 "3、张华认为，该方法有效。" 这类
+    # 正文句误保护；只看编号+单名则反向漏保护 "1. 张三. 某研究[J]. 2020."。
+    # 不要恢复宽泛的 ^\s*\d+[\.\、]（会整段误保护编号正文段）。
+    NUMBERED_PREFIX_PATTERN = re.compile(r"^\s*\d+[\.\、]\s*")
+    NUMBERED_AUTHOR_PATTERN = re.compile(
+        r"^\s*\d+[\.\、]\s*"
+        r"(?:"
+        # 中文作者：单作者"张三." 或多作者"张三, 李四."（第二个名字后也须句读，
+        # 避免 "王某指出，该方法…" 这类 主语+动词+逗号 的正文句误判为作者）
+        r"[一-鿿]{2,4}\s*(?:[.．。]|[,，、]\s*[一-鿿]{2,4}\s*[,，、.．。])"
+        r"|[A-Z][a-z]+,\s+[A-Z]\."          # Smith, J.
+        r"|[A-Z][a-z]+,\s+[A-Z][a-z]+\b"    # Smith, John
+        r")"
+    )
+    BIBLIOGRAPHIC_EVIDENCE_PATTERN = re.compile(
+        r"\[[JMDCANRSZ]\]"                  # GB/T 7714 文献类型标识
+        r"|doi\s*:?\s*\S+|DOI\s*:?\s*\S+"
+        r"|\b(?:19|20)\d{2}\b"              # 四位年份
+        r"|出版社|学报|期刊"
+        r"|\bJournal\b|\bProceedings\b|\bVol\.|\bpp\.\b"
+        , re.IGNORECASE
+    )
 
     # 参考文献段落特征（整段判定）
     REFERENCE_SECTION_HEADERS = [
@@ -317,6 +344,20 @@ class ProtectionClassifier:
                         is_protected=True,
                         reason=f"位于'{header}'之后的参考文献条目"
                     )
+
+        # 编号参考文献条目（"1. 张三. 某研究[J]. 2020." / "1. Smith, J. ..."）。
+        # 需要 作者标记 + 文献学证据 同时成立；普通编号正文段
+        # （"1. 本文围绕…" / "3、张华认为，…"）缺少文献学证据，不会命中。
+        if (
+            self.NUMBERED_PREFIX_PATTERN.match(text)
+            and self.NUMBERED_AUTHOR_PATTERN.match(text)
+            and self.BIBLIOGRAPHIC_EVIDENCE_PATTERN.search(text)
+        ):
+            return ProtectionResult(
+                is_protected=True,
+                reason="参考文献编号条目",
+                confidence=0.9,
+            )
 
         # 检查自身是否匹配参考文献格式
         for pat in self.REFERENCE_PATTERNS:

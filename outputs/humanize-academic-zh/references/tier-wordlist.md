@@ -174,9 +174,9 @@
 
 | Tier | 来源 |
 |---|---|
-| Tier 1 | 11-humanizer-academic-zh-main "优先替换"表 + 47-conorbronsdon Tier 1 英文词表中文等价 + 49-voidborne 165 替换模式中的高权重项 |
-| Tier 2 | 11-humanizer-academic-zh-main "次要替换"表 + 47-conorbronsdon Tier 2 英文词表中文化 |
-| Tier 3 | 47-conorbronsdon Tier 3 英文词表中文化 + 12-humanizer-zh-academic-main 模式 11 |
+| Tier 1 | 11-skills/humanizer-academic-zh-main "优先替换"表 + 47-conorbronsdon Tier 1 英文词表中文等价 + 49-voidborne 165 替换模式中的高权重项 |
+| Tier 2 | 11-skills/humanizer-academic-zh-main "次要替换"表 + 47-conorbronsdon Tier 2 英文词表中文化 |
+| Tier 3 | 47-conorbronsdon Tier 3 英文词表中文化 + 12-skills/humanizer-zh-academic-main 模式 11 |
 
 ---
 

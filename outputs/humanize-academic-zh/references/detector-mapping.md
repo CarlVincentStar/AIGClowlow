@@ -2,7 +2,7 @@
 
 > 配套 `SKILL.md § 11` 使用。覆盖知网 AMLC、万方、维普通达、Turnitin 中文版、GPTZero 中文 五个主流中文 AIGC 检测器。
 >
-> **数据来源**：`48-copaper-ai-chinese-de-aigc` 的检测器对应表 + `49-voidborne-d-humanize-chinese` 的 HC3 数据集统计校准。**未在本 Skill 内做新增的检测器原生测试**——v1.0 前补做 3-5 篇小样本验证（PRD § 11 里程碑 M6）。
+> **数据来源**：`skills/48-copaper-ai-chinese-de-aigc` 的检测器对应表 + `skills/49-voidborne-d-humanize-chinese` 的 HC3 数据集统计校准。**未在本 Skill 内做新增的检测器原生测试**——v1.0 前补做 3-5 篇小样本验证（PRD § 11 里程碑 M6）。
 
 ---
 
@@ -51,7 +51,7 @@
 4. P03 AI 高频形容词
 5. P15 总分总结构
 
-**预期改写降幅**：完成前 3 条 → AIGC 率约降 25 个百分点；完成全部 5 条 → 约降 35-40 个百分点（基于 `humanizer-zh-academic-main` 的 50→11 实验经验外推）。
+**预期改写降幅**：完成前 3 条 → AIGC 率约降 25 个百分点；完成全部 5 条 → 约降 35-40 个百分点（基于 `skills/humanizer-zh-academic-main` 的 50→11 实验经验外推）。
 
 #### ⚠️ 知网专项 · "清干净却没降下来"的诊断与激进打法
 

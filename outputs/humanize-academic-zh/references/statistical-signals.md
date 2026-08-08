@@ -2,7 +2,7 @@
 
 > 配套 `SKILL.md § 8`（抗检测核心杠杆）使用。回答同一个问题：**为什么表层套话清干净了，知网/维普还是高判？** 因为检测器真正打分的是这一层——句长与段落的统计分布，不是某个四字套话。
 >
-> **数据来源**：`49-voidborne-d-humanize-chinese` 的 HC3-Chinese（300+300 人类/AI 样本）Cohen's d 校准 + `48-copaper/scoring.md` 节奏维度 + `humanizer-zh-academic-main` 段内节奏检查表。本文件把这些源里被现有 skill 漏掉的**段内信号**补齐。
+> **数据来源**：`skills/49-voidborne-d-humanize-chinese` 的 HC3-Chinese（300+300 人类/AI 样本）Cohen's d 校准 + `48-copaper/scoring.md` 节奏维度 + `skills/humanizer-zh-academic-main` 段内节奏检查表。本文件把这些源里被现有 skill 漏掉的**段内信号**补齐。
 
 ---
 
@@ -94,8 +94,8 @@ d=0.47，弱信号。不设硬目标。仅当 `metrics.py` 显示逗号密度异
 
 ## 7 源溯
 
-- 全部 Cohen's d 数值、段内句长 CV、段长 CV、跨段 trigram、短句<10、逗号密度、GLTR：`49-voidborne-d-humanize-chinese/SKILL.md` 的 HC3-Chinese 基准段（v5.0）。
-- 段内长短交替、"无全长句段落"检查：`humanizer-zh-academic-main/SKILL_full.md` 全文节奏检查表 + `48-copaper/references/scoring.md` 节奏性维度。
+- 全部 Cohen's d 数值、段内句长 CV、段长 CV、跨段 trigram、短句<10、逗号密度、GLTR：`skills/49-voidborne-d-humanize-chinese/SKILL.md` 的 HC3-Chinese 基准段（v5.0）。
+- 段内长短交替、"无全长句段落"检查：`skills/humanizer-zh-academic-main/SKILL_full.md` 全文节奏检查表 + `48-copaper/references/scoring.md` 节奏性维度。
 - 短句示例与"开新话题/收尾用短句"手法：`48-copaper/scoring.md` 节奏技巧 + `49-voidborne` 第二步改写策略。
 
 ---

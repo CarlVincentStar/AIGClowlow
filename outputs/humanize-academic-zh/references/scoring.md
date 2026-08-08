@@ -295,7 +295,7 @@ variance = statistics.variance(lengths)
 | 45-55 | 25%-40% |
 | < 45 | > 40% |
 
-> 数据来源：`humanizer-zh-academic-main` 的 50%→11% 实验、`49-voidborne-d-humanize-chinese` 的 96→13 工作汇报样本回归。**未经本 Skill 的原生检测器测试**——v1.0 之前补做 3-5 篇小样本真实检测器验证（见 PRD § 11 里程碑 M6）。
+> 数据来源：`skills/humanizer-zh-academic-main` 的 50%→11% 实验、`skills/49-voidborne-d-humanize-chinese` 的 96→13 工作汇报样本回归。**未经本 Skill 的原生检测器测试**——v1.0 之前补做 3-5 篇小样本真实检测器验证（见 PRD § 11 里程碑 M6）。
 
 ---
 

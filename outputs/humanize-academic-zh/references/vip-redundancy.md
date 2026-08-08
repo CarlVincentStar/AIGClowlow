@@ -11,7 +11,7 @@
 >
 > 其他检测器场景**禁止启用**。其他场景下启用会降低学术质感且对其他检测器无效。
 >
-> **来源**：`humanize-cn/维普降AI.md` + `humanize-cn/降AI率.md` 的"句法冗余化"规则蒸馏。
+> **来源**：`skills/humanize-cn/维普降AI.md` + `skills/humanize-cn/降AI率.md` 的"句法冗余化"规则蒸馏。
 
 ---
 
@@ -172,11 +172,11 @@
 
 ## 来源溯
 
-- 规则 1（动词短语扩展）：`humanize-cn/维普降AI.md` + `humanize-cn/降AI率.md` "句法冗余化"规则
-- 规则 2（加结构助词）：`humanize-cn/维普降AI.md` "增加辅助词/结构"
-- 规则 3（整合括号）：`humanize-cn/维普降AI.md` "Bracket Content Integration"
-- 规则 4（"把"字句）：`humanize-cn/维普降AI.md` "句式微调"
-- 规则 5（条件句口语化）：`humanize-cn/维普降AI.md` "条件句式转换"
+- 规则 1（动词短语扩展）：`skills/humanize-cn/维普降AI.md` + `skills/humanize-cn/降AI率.md` "句法冗余化"规则
+- 规则 2（加结构助词）：`skills/humanize-cn/维普降AI.md` "增加辅助词/结构"
+- 规则 3（整合括号）：`skills/humanize-cn/维普降AI.md` "Bracket Content Integration"
+- 规则 4（"把"字句）：`skills/humanize-cn/维普降AI.md` "句式微调"
+- 规则 5（条件句口语化）：`skills/humanize-cn/维普降AI.md` "条件句式转换"
 - 严格禁用项 + 切换边界：本蒸馏过程的新增（PRD 6.3 差异 1 的取舍决策）
 
 ---

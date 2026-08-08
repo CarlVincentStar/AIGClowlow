@@ -8,3 +8,4 @@ node_modules/
 dist/
 *.tsbuildinfo
 *.timestamp-*.mjs
+outputs/test-fixtures/v0.5-rewrite-smoke-latest.json

@@ -61,7 +61,7 @@
 - 或替换为带研究情境的具体表达："基于本文 2015-2023 年的面板数据..."
 - 段落开头如果只剩半句，重新组织语序，让具体名词作主语
 
-**来源溯**：`48-copaper/patterns.md#P01` + `humanizer-zh-academic-main/SKILL.md#模式7` + `humanize-cn/降ai.md` 负面清单
+**来源溯**：`48-copaper/patterns.md#P01` + `skills/humanizer-zh-academic-main/SKILL.md#模式7` + `skills/humanize-cn/降ai.md` 负面清单
 
 ---
 
@@ -93,7 +93,7 @@
 
 **例外保留**：单段内 ≤ 1 次"特别是 / 尤其是 / 需要说明的是"属于学术正常用法，不强制删除。
 
-**来源溯**：`48-copaper/patterns.md#P02` + `humanizer-zh-academic-main/SKILL.md#模式21` + `humanizer-zh-academic-main/SKILL.md#模式9`
+**来源溯**：`48-copaper/patterns.md#P02` + `skills/humanizer-zh-academic-main/SKILL.md#模式21` + `skills/humanizer-zh-academic-main/SKILL.md#模式9`
 
 ---
 
@@ -118,7 +118,7 @@
 
 **关键边界**：统计学含义的"显著（significant）"必须保留，并配以 p 值或置信区间。
 
-**来源溯**：`48-copaper/patterns.md#P03` + `humanizer-zh-academic-main/SKILL.md#模式10` + `47-conorbronsdon` Tier 1/2 词表中文化
+**来源溯**：`48-copaper/patterns.md#P03` + `skills/humanizer-zh-academic-main/SKILL.md#模式10` + `47-conorbronsdon` Tier 1/2 词表中文化
 
 ---
 
@@ -196,7 +196,7 @@
 
 **保留场景**：明确的功能性描述（"X 在 Y 系统中充当中介变量"）可保留，因为"充当中介变量"是统计学专业表述。
 
-**来源溯**：`humanizer-academic-zh-main/SKILL.md#模式11` + `humanizer-zh-academic-main/SKILL.md#模式12` + 英文 1/7 的 "serves as" 项中文等价
+**来源溯**：`skills/humanizer-academic-zh-main/SKILL.md#模式11` + `skills/humanizer-zh-academic-main/SKILL.md#模式12` + 英文 1/7 的 "serves as" 项中文等价
 
 ---
 
@@ -216,7 +216,7 @@
 - "研究表明..." → 补具体作者+年份：「Acemoglu (2022) 指出...」
 - 无主句 → 补主语：「我们用 X 方法估计 Y，发现 Z」
 
-**来源溯**：`48-copaper/patterns.md#P07` + `humanizer-zh-academic-main/SKILL.md#模式4` + 英文 5 的 "vague attributions"
+**来源溯**：`48-copaper/patterns.md#P07` + `skills/humanizer-zh-academic-main/SKILL.md#模式4` + 英文 5 的 "vague attributions"
 
 ---
 
@@ -238,7 +238,7 @@
 
 **保留场景**：方法章节中"样本被剔除 / 数据被缩尾"等技术性被动是规范用法，不改。
 
-**来源溯**：`humanizer-academic-zh-main/SKILL.md#模式4` + `humanizer-zh-academic-main/SKILL.md#模式12` + 英文 1/5 的被动语态
+**来源溯**：`skills/humanizer-academic-zh-main/SKILL.md#模式4` + `skills/humanizer-zh-academic-main/SKILL.md#模式12` + 英文 1/5 的被动语态
 
 ---
 
@@ -273,7 +273,7 @@
 
 **硬约束**：全文以"依据 XX 理论"开头的段 ≤ 20% 段落数（见 § 7）。
 
-**来源溯**：`humanizer-zh-academic-main/SKILL.md#模式1` + `humanizer-academic-zh-main/SKILL.md#模式2`
+**来源溯**：`skills/humanizer-zh-academic-main/SKILL.md#模式1` + `skills/humanizer-academic-zh-main/SKILL.md#模式2`
 
 ---
 
@@ -298,7 +298,7 @@
 
 **硬约束**：每段三元并列 ≤ 1 处（见 § 7）。
 
-**来源溯**：`48-copaper/patterns.md#P11` + `humanizer-zh-academic-main/SKILL.md#模式3` + `humanizer-zh-academic-main/SKILL.md#模式14`
+**来源溯**：`48-copaper/patterns.md#P11` + `skills/humanizer-zh-academic-main/SKILL.md#模式3` + `skills/humanizer-zh-academic-main/SKILL.md#模式14`
 
 ---
 
@@ -326,7 +326,7 @@
 
 **硬约束**：全文 ≤ 1 处（见 § 7）。
 
-**来源溯**：`humanizer-zh-academic-main/SKILL.md#模式2` + `humanizer-academic-zh-main/SKILL.md#模式3`
+**来源溯**：`skills/humanizer-zh-academic-main/SKILL.md#模式2` + `skills/humanizer-academic-zh-main/SKILL.md#模式3`
 
 ---
 
@@ -359,7 +359,7 @@
 
 > ⚠️ **中句塌陷陷阱**：只盯"加了几个短句"不够。若短句加够了但长句被砍光，句子会全挤进中段（中句 >70%），知网照样高判。必须长短两端同时拉开。
 
-**来源溯**：`48-copaper/patterns.md#P06` + `49-voidborne` 统计校准 + `humanize-cn/降ai.md` 的"高突发性" + 本 Skill 测试样本前后量化对比
+**来源溯**：`48-copaper/patterns.md#P06` + `49-voidborne` 统计校准 + `skills/humanize-cn/降ai.md` 的"高突发性" + 本 Skill 测试样本前后量化对比
 
 ---
 
@@ -381,7 +381,7 @@
 >
 > ✅ Acemoglu and Restrepo (2022) 在 QJE 的估计显示，2010-2018 年美国制造业数字化每增加一个标准差，TFP 提升 4.3%（t = 3.81）。
 
-**来源溯**：`48-copaper/patterns.md#P13` + `humanizer-zh-academic-main/SKILL.md#模式8` + 英文 1/4/5 的 vague attribution
+**来源溯**：`48-copaper/patterns.md#P13` + `skills/humanizer-zh-academic-main/SKILL.md#模式8` + 英文 1/4/5 的 vague attribution
 
 ---
 
@@ -402,7 +402,7 @@
 **改写后**：
 > 如何解释基准结果？我们考察了信息不对称这条路径。表 5 的中介效应检验显示，数字化转型指数每提高一个标准差，分析师预测分歧度下降 0.21 个标准差。这条路径解释了基准系数的 37%。
 
-**来源溯**：`48-copaper/patterns.md#P10` + `humanizer-zh-academic-main/SKILL.md#模式7`
+**来源溯**：`48-copaper/patterns.md#P10` + `skills/humanizer-zh-academic-main/SKILL.md#模式7`
 
 ---
 
@@ -432,7 +432,7 @@
 
 **硬约束**：见 § 7 绝对化断言 0 处的硬约束。
 
-**来源溯**：`48-copaper/patterns.md#P12` + `humanizer-zh-academic-main/SKILL.md#模式11` + 英文 1 的 hedge 章节
+**来源溯**：`48-copaper/patterns.md#P12` + `skills/humanizer-zh-academic-main/SKILL.md#模式11` + 英文 1 的 hedge 章节
 
 ---
 
@@ -482,7 +482,7 @@
 
 **反向陷阱**：hedge 堆叠"可能、或许、潜在地、某种程度上"是另一类 AI 痕迹（过度对冲），不属于本模式的修复方向。注入 hedge 是为了认识论谨慎，不是越多越好。
 
-**来源溯**：`48-copaper/patterns.md#P14` + `humanizer-zh-academic-main` 写作气质章 + 英文 1 的 hedge 双层细分
+**来源溯**：`48-copaper/patterns.md#P14` + `skills/humanizer-zh-academic-main` 写作气质章 + 英文 1 的 hedge 双层细分
 
 ---
 
@@ -509,7 +509,7 @@
 **改写后**：
 > 该研究最主要的贡献，在于提出了一个此前被忽视的分析维度——「制度性摩擦」。
 
-**来源溯**：`48-copaper/patterns.md#P11` + `48-copaper/patterns.md#P16` + `humanizer-zh-academic-main/SKILL.md#模式6+13+14` + 英文 1 的"rule of three"
+**来源溯**：`48-copaper/patterns.md#P11` + `48-copaper/patterns.md#P16` + `skills/humanizer-zh-academic-main/SKILL.md#模式6+13+14` + 英文 1 的"rule of three"
 
 ---
 
@@ -532,7 +532,7 @@
 
 **硬约束**：泛化结尾 0 处（见 § 7）。
 
-**来源溯**：`48-copaper/patterns.md#P17` + `humanizer-zh-academic-main/SKILL.md#模式10`
+**来源溯**：`48-copaper/patterns.md#P17` + `skills/humanizer-zh-academic-main/SKILL.md#模式10`
 
 ---
 
@@ -560,7 +560,7 @@
 
 **硬约束**：见 § 7。
 
-**来源溯**：`humanizer-zh-academic-main/SKILL.md#模式15` + `humanizer-academic-zh-main/SKILL.md#模式17` + 英文 1 em dash 零容忍（不直接采用）
+**来源溯**：`skills/humanizer-zh-academic-main/SKILL.md#模式15` + `skills/humanizer-academic-zh-main/SKILL.md#模式17` + 英文 1 em dash 零容忍（不直接采用）
 
 ---
 
@@ -588,7 +588,7 @@
 
 **硬约束**：见 § 7 全文加粗 ≤ 5 处、表情符号 0 处。
 
-**来源溯**：`humanizer-zh-academic-main/SKILL.md#模式16` + `humanizer-academic-zh-main/SKILL.md#模式18-20` + 英文 1/4 的 formatting 章节
+**来源溯**：`skills/humanizer-zh-academic-main/SKILL.md#模式16` + `skills/humanizer-academic-zh-main/SKILL.md#模式18-20` + 英文 1/4 的 formatting 章节
 
 ---
 
@@ -634,11 +634,11 @@
 | P22 | 11, 12 | 英文 1/4 formatting |
 
 **源编号对照**：
-- 48 = `48-copaper-ai-chinese-de-aigc`
-- 11 = `humanizer-academic-zh-main`
-- 12 = `humanizer-zh-academic-main`
-- 49 = `49-voidborne-d-humanize-chinese`
-- 英文 1/4/5/7/8 = `44-matsuikentaro1` / `47-conorbronsdon` / `45-stephenturner` / `Humanizer-zh-main`（翻译版）/ `46-hardikpandya`
+- 48 = `skills/48-copaper-ai-chinese-de-aigc`
+- 11 = `skills/humanizer-academic-zh-main`
+- 12 = `skills/humanizer-zh-academic-main`
+- 49 = `skills/49-voidborne-d-humanize-chinese`
+- 英文 1/4/5/7/8 = `44-matsuikentaro1` / `47-conorbronsdon` / `45-stephenturner` / `skills/Humanizer-zh-main`（翻译版）/ `46-hardikpandya`
 
 ---
 

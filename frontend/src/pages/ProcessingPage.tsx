@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { TaskPollingCancelled, pollTaskUntilTerminal } from "../api/taskPolling";
 import { ProgressBar } from "../components/ProgressBar";
-import type { TaskStatusResponse, UploadResponse } from "../types";
+import { Badge, Button, Panel } from "../components/ui";
+import type { TaskStatus, TaskStatusResponse, UploadResponse } from "../types";
 
 interface Props {
   upload: UploadResponse;
@@ -11,6 +13,14 @@ interface Props {
   onDone: () => void;
   onCancel: () => void;
 }
+
+const STATUS_META: Record<TaskStatus, { label: string; tone: "neutral" | "brand" | "success" | "warning" | "danger" }> = {
+  queued: { label: "排队中", tone: "neutral" },
+  processing: { label: "处理中", tone: "brand" },
+  completed: { label: "已完成", tone: "success" },
+  completed_with_errors: { label: "部分完成", tone: "warning" },
+  failed: { label: "任务失败", tone: "danger" },
+};
 
 export function ProcessingPage({ upload, taskId, onDone, onCancel }: Props) {
   const [task, setTask] = useState<TaskStatusResponse>({
@@ -22,61 +32,57 @@ export function ProcessingPage({ upload, taskId, onDone, onCancel }: Props) {
   const doneRef = useRef(false);
 
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout>;
     let cancelled = false;
 
-    async function poll() {
-      try {
-        const t = await api.getTask(taskId);
-        if (cancelled) return;
-        setTask(t);
-        if (t.status === "completed" || t.status === "completed_with_errors") {
-          // 部分段失败（completed_with_errors）同样是终态：进入对比视图，失败段可单独重试。
-          if (!doneRef.current) {
-            doneRef.current = true;
-            setTimeout(onDone, 400); // 让用户看到 100%
-          }
-          return;
-        }
-        if (t.status === "failed") {
-          setError("任务处理失败，请返回重试。");
-          return;
-        }
-        timer = setTimeout(poll, 700);
-      } catch (e) {
-        if (cancelled) return;
+    pollTaskUntilTerminal(api, taskId, {
+      intervalMs: 700,
+      retryIntervalMs: 1200,
+      timeoutMs: 120_000,
+      isCancelled: () => cancelled,
+      onUpdate: setTask,
+      failedMessage: "任务处理失败",
+    })
+      .then(() => {
+        if (cancelled || doneRef.current) return;
+        doneRef.current = true;
+        setTimeout(onDone, 400);
+      })
+      .catch((e) => {
+        if (cancelled || e instanceof TaskPollingCancelled) return;
         setError(e instanceof Error ? e.message : "轮询任务失败");
-      }
-    }
+      });
 
-    poll();
     return () => {
       cancelled = true;
-      clearTimeout(timer);
     };
   }, [taskId, onDone]);
 
-  return (
-    <div className="space-y-6">
-      <h2 className="text-base font-semibold text-slate-800">正在改写「{upload.filename}」</h2>
+  const statusMeta = STATUS_META[task.status] ?? STATUS_META.processing;
 
-      <div className="rounded-2xl border border-slate-200 bg-white p-6">
+  return (
+    <div className="mx-auto max-w-2xl space-y-5 py-4">
+      <Panel className="space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold uppercase tracking-wide text-brand-600">改写处理中</p>
+            <h2 className="truncate text-lg font-semibold text-slate-900">{upload.filename}</h2>
+            <p className="mt-1 text-xs text-slate-400">任务 #{taskId.slice(-8)}</p>
+          </div>
+          <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+        </div>
+
         <ProgressBar processed={task.processed} total={task.total} />
-        <p className="mt-4 text-sm text-slate-500">
-          长文档采用异步并发处理，单段失败不影响整体；完成后将进入逐段对比视图。
+
+        <p className="text-sm leading-6 text-slate-500">
+          长文档采用异步并发处理，单段失败不影响整体；完成后将自动进入逐段对比视图。
         </p>
-      </div>
+      </Panel>
 
       {error && (
-        <div className="space-y-3">
-          <p className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>
-          <button
-            onClick={onCancel}
-            className="rounded-lg border border-slate-300 px-4 py-2 text-sm text-slate-600 hover:bg-slate-50"
-          >
-            返回重新上传
-          </button>
-        </div>
+        <Panel className="space-y-3 border-rose-200">
+          <p className="text-sm text-rose-700">{error}</p>
+          <Button onClick={onCancel}>返回重新上传</Button>
+        </Panel>
       )}
     </div>
   );

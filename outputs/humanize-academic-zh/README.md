@@ -100,8 +100,8 @@ python3 references/metrics.py --compare 原文.md 改写后.md   # 前后对比
 | < 45 | > 40% |
 
 源资料的实验记录：
-- `humanizer-zh-academic-main`：50% → 11%（学术论文）
-- `49-voidborne-d-humanize-chinese`：工作汇报 96 → 13，学术 hero 100 → 35
+- `skills/humanizer-zh-academic-main`：50% → 11%（学术论文）
+- `skills/49-voidborne-d-humanize-chinese`：工作汇报 96 → 13，学术 hero 100 → 35
 
 ### 适用范围
 
@@ -162,7 +162,7 @@ Paste `SYSTEM_PROMPT.md` as the system prompt. Paste the paper text as the user 
 
 ## 致谢与引用源
 
-本工具蒸馏自以下开源中英降 AIGC skill 与 prompt，特此致谢。下表 12 条编号对应 PRD 附录 A 完整清单，其中 **#8 / #9 / #10 来自同一私有目录 `humanize-cn/`**，按来源单位计为 1 项，合并后共 **11 项独立来源**：
+本工具蒸馏自以下开源中英降 AIGC skill 与 prompt，特此致谢。下表 12 条编号对应 PRD 附录 A 完整清单，其中 **#8 / #9 / #10 来自同一私有目录 `skills/humanize-cn/`**，按来源单位计为 1 项，合并后共 **11 项独立来源**：
 
 | 编号 | 项目 | 语言 | 主要贡献 |
 |---|---|---|---|
@@ -173,11 +173,11 @@ Paste `SYSTEM_PROMPT.md` as the system prompt. Paste the paper text as the user 
 | 5 | [CoPaper.AI · Stanford REAP / ai-chinese-de-aigc](https://github.com/brycewang-stanford/Awesome-Agent-Skills-for-Empirical-Research) | CN | 中文 AI 五大结构性特征、17 类模式、五步闭环、分章节策略、检测器映射 |
 | 6 | [voidborne/d-humanize-chinese](https://github.com/voidborne) | CN | HC3 数据集统计校准、scene-aware LR、165 替换 + CiLin |
 | 7 | [blader/humanizer 中文翻译版（Humanizer-zh）](https://github.com/blader/humanizer) | CN | 24 类通用模式 + 5 维评分 |
-| 8 | humanize-cn/降AI率.md | CN（私有） | 五条改写策略（词汇降维、句法冗余化、逻辑松散化等） |
-| 9 | humanize-cn/维普降AI.md | CN（私有） | 维普专项冗余化策略 |
-| 10 | humanize-cn/降ai.md | CN（私有） | Humanizer Pro 高困惑度 + 高突发性 |
-| 11 | [humanizer-academic-zh-main](https://github.com/yuluoxianjun/humanizer-academic-zh) | CN | 25 类 AI 模式、独立 SYSTEM_PROMPT、术语稳定性 |
-| 12 | [humanizer-zh-academic-main](https://github.com/redbaronyyyyy-eng/humanizer-zh-academic) | CN | 16 模式 + 7 硬约束 + SOP + 6 维评分（含抗检测性）+ 噪声预算 + 文体标定 |
+| 8 | skills/humanize-cn/降AI率.md | CN（私有） | 五条改写策略（词汇降维、句法冗余化、逻辑松散化等） |
+| 9 | skills/humanize-cn/维普降AI.md | CN（私有） | 维普专项冗余化策略 |
+| 10 | skills/humanize-cn/降ai.md | CN（私有） | Humanizer Pro 高困惑度 + 高突发性 |
+| 11 | [skills/humanizer-academic-zh-main](https://github.com/yuluoxianjun/humanizer-academic-zh) | CN | 25 类 AI 模式、独立 SYSTEM_PROMPT、术语稳定性 |
+| 12 | [skills/humanizer-zh-academic-main](https://github.com/redbaronyyyyy-eng/humanizer-zh-academic) | CN | 16 模式 + 7 硬约束 + SOP + 6 维评分（含抗检测性）+ 噪声预算 + 文体标定 |
 
 > 注：项目编号与 PRD 附录 A 一致。每条蒸馏后的模式 / 规则 / 评分维度都在 `references/patterns.md` 和 `references/scoring.md` 末尾标注了源溯。
 

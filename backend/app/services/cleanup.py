@@ -1,40 +1,56 @@
 """Retention cleanup for the in-memory document/task stores.
 
-``RETENTION_HOURS`` controls how long a finished task (and its document) is kept
-after completion. Cleanup is opportunistic: it runs at the start of ``/api/upload``
-so the next user activity reclaims memory for items whose retention window has
-passed. A fresh ``Settings()`` is read each call so the value can be changed via
-environment without depending on the process-wide settings cache.
+``RETENTION_HOURS`` controls how long an upload, its source DOCX bytes, linked
+terminal tasks, and recent-history entry are kept. A finished rewrite extends
+the window from its completion time; an upload with no task expires from its
+``uploaded_at`` time. Cleanup runs from three places so expired sensitive data
+is reclaimed without depending on a new upload: at the start of ``/api/upload``,
+on the ``/api/history`` and ``/api/usage`` read endpoints, and from a periodic
+lifespan loop (``CLEANUP_INTERVAL_SECONDS``) so even a fully idle server
+eventually purges expired items. Active (queued/processing) tasks are never
+cleaned. Cleanup uses the same cached/runtime-overridable ``get_settings()``
+source as upload and history, so one request cannot observe two conflicting
+retention policies.
 """
 
 import time
+from datetime import datetime, timezone
 
-from app.config import Settings
-from app.services.store import DOCUMENTS, TASKS
-
-TERMINAL_STATUSES = {"completed", "completed_with_errors", "failed"}
+from app.config import get_settings
+from app.services.store import (
+    TERMINAL_TASK_STATUSES,
+    delete_document,
+    delete_task,
+    document_expires_at,
+    has_active_tasks,
+    list_documents,
+    list_task_items,
+)
+from app.services.usage_history import remove_history_item
 
 
 def cleanup_expired_items(now: float | None = None) -> None:
-    settings = Settings()
+    settings = get_settings()
     current = time.time() if now is None else now
-    retention_seconds = max(settings.retention_hours, 0) * 3600
+    current_utc = datetime.fromtimestamp(current, tz=timezone.utc)
 
-    expired_doc_ids: set[str] = set()
-    for task_id, task in list(TASKS.items()):
-        if task.get("status") not in TERMINAL_STATUSES:
+    # Iterate over snapshots so deleting a document and its terminal tasks never
+    # mutates the collection currently being traversed.
+    for document in list_documents():
+        doc_id = document.doc_id
+        if has_active_tasks(doc_id):
             continue
-        finished_at = task.get("finished_at")
-        if finished_at is None:
+        expires_at = document_expires_at(doc_id, settings.retention_hours)
+        if expires_at is None or current_utc < expires_at:
             continue
-        if retention_seconds == 0 or current - finished_at >= retention_seconds:
-            doc_id = task.get("doc_id")
-            if doc_id is not None:
-                expired_doc_ids.add(doc_id)
-            TASKS.pop(task_id, None)
 
-    # Only drop a document if no remaining task still references it.
-    referenced = {task.get("doc_id") for task in TASKS.values()}
-    for doc_id in expired_doc_ids:
-        if doc_id not in referenced:
-            DOCUMENTS.pop(doc_id, None)
+        linked_terminal_task_ids = [
+            task_id
+            for task_id, task in list_task_items()
+            if task.get("doc_id") == doc_id
+            and task.get("status") in TERMINAL_TASK_STATUSES
+        ]
+        for task_id in linked_terminal_task_ids:
+            delete_task(task_id)
+        delete_document(doc_id)
+        remove_history_item(doc_id)

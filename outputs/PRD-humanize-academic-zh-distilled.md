@@ -26,15 +26,15 @@
 
 工作目录下 11 份开源资料覆盖了中、英两条技术路线（详见附录 A），但每一份单独使用都存在以下至少一个问题：
 
-第一类是**通用 vs. 学术错位**。`Humanizer-zh-main`、`humanize-cn/降ai.md` 这类资料把所有 AI 痕迹（包括营销腔、抒情、口语化）当成同一个问题处理，对学术论文场景过度激进——它们会主张"加入个人情绪""允许逻辑跳跃""使用反问"，这些在学位论文里会反向损伤学术性。
+第一类是**通用 vs. 学术错位**。`skills/Humanizer-zh-main`、`skills/humanize-cn/降ai.md` 这类资料把所有 AI 痕迹（包括营销腔、抒情、口语化）当成同一个问题处理，对学术论文场景过度激进——它们会主张"加入个人情绪""允许逻辑跳跃""使用反问"，这些在学位论文里会反向损伤学术性。
 
-第二类是**英文范式硬搬中文**。`44-matsuikentaro1-humanizer_academic`、`45-stephenturner-skill-deslop`、`46-hardikpandya-stop-slop`、`47-conorbronsdon-avoid-ai-writing` 都是英文医学/科学/通用写作的去 AI 化方案，覆盖的是 "em dash / serves as / delve / -ing 现在分词" 这些英文 LLM 的统计特征，对中文 AI 文本的"四字套话、虚词堆叠、机械连接词、总分总对称、回音壁"这一整类完全不涉及。
+第二类是**英文范式硬搬中文**。`skills/44-matsuikentaro1-humanizer_academic`、`skills/45-stephenturner-skill-deslop`、`skills/46-hardikpandya-stop-slop`、`skills/47-conorbronsdon-avoid-ai-writing` 都是英文医学/科学/通用写作的去 AI 化方案，覆盖的是 "em dash / serves as / delve / -ing 现在分词" 这些英文 LLM 的统计特征，对中文 AI 文本的"四字套话、虚词堆叠、机械连接词、总分总对称、回音壁"这一整类完全不涉及。
 
-第三类是**策略冲突**。`humanize-cn/降AI率.md` 主张"句法冗余化、词汇降维"（把短句拉长、把书面词换口语词），`humanize-cn/维普降AI.md` 主张"增加冗余与解释性"（动词短语扩展、加助词），二者其实就是同一种"故意拉长稀释"策略，**但与 `humanizer-zh-academic` / `humanizer-academic-zh` 的"删除冗余套话、保持术语稳定"策略直接冲突**。学术场景下后者更对，但前者在维普检测器上确实见效——这说明不同检测器有不同的敏感点，需要分清。
+第三类是**策略冲突**。`skills/humanize-cn/降AI率.md` 主张"句法冗余化、词汇降维"（把短句拉长、把书面词换口语词），`skills/humanize-cn/维普降AI.md` 主张"增加冗余与解释性"（动词短语扩展、加助词），二者其实就是同一种"故意拉长稀释"策略，**但与 `humanizer-zh-academic` / `humanizer-academic-zh` 的"删除冗余套话、保持术语稳定"策略直接冲突**。学术场景下后者更对，但前者在维普检测器上确实见效——这说明不同检测器有不同的敏感点，需要分清。
 
-第四类是**深度割裂**。`48-copaper-ai-chinese-de-aigc` 有最完整的 17 类模式库 + 分章节策略 + 五维评分，但缺少"硬约束"和"噪声预算"两个工程化机制；`humanizer-zh-academic-main` 有 7 项硬约束 + 噪声预算 + 6 维评分（含独创的抗检测性维度），但缺少分章节策略和检测器对应表；`49-voidborne-d-humanize-chinese` 有最严谨的统计校准（HC3 数据集、Cohen's d、scene-aware LR），但作为纯工具脚本，缺少给 LLM 用的人类可读 prompt 指南。
+第四类是**深度割裂**。`skills/48-copaper-ai-chinese-de-aigc` 有最完整的 17 类模式库 + 分章节策略 + 五维评分，但缺少"硬约束"和"噪声预算"两个工程化机制；`skills/humanizer-zh-academic-main` 有 7 项硬约束 + 噪声预算 + 6 维评分（含独创的抗检测性维度），但缺少分章节策略和检测器对应表；`skills/49-voidborne-d-humanize-chinese` 有最严谨的统计校准（HC3 数据集、Cohen's d、scene-aware LR），但作为纯工具脚本，缺少给 LLM 用的人类可读 prompt 指南。
 
-第五类是**部署形态单一**。绝大多数源资料只提供 SKILL.md 一种形态，意味着用户只能在 Claude Code 这类 Agent 环境用，无法把同样的策略直接粘到 GPT、Gemini、Kimi、DeepSeek 等其他模型上独立使用。`humanizer-academic-zh-main` 是唯一同时提供 `SKILL.md + SYSTEM_PROMPT.md` 两个文件的，但二者内容几乎一字不差——没有针对两种形态做差异化设计。
+第五类是**部署形态单一**。绝大多数源资料只提供 SKILL.md 一种形态，意味着用户只能在 Claude Code 这类 Agent 环境用，无法把同样的策略直接粘到 GPT、Gemini、Kimi、DeepSeek 等其他模型上独立使用。`skills/humanizer-academic-zh-main` 是唯一同时提供 `SKILL.md + SYSTEM_PROMPT.md` 两个文件的，但二者内容几乎一字不差——没有针对两种形态做差异化设计。
 
 ### 1.2 蒸馏的必要性
 
@@ -52,7 +52,7 @@
 
 ### 2.2 量化目标
 
-- AIGC 检测率：单篇论文均值降幅 ≥ 30 个百分点（参照 `humanizer-zh-academic-main` 的 50%→11% 实测、`49-voidborne-d-humanize-chinese` 的 96→13 工作汇报样本回归）。
+- AIGC 检测率：单篇论文均值降幅 ≥ 30 个百分点（参照 `skills/humanizer-zh-academic-main` 的 50%→11% 实测、`skills/49-voidborne-d-humanize-chinese` 的 96→13 工作汇报样本回归）。
 - 学术质量：改写后论文的"具体性、谨慎性、信息密度、术语稳定性"四项不下降（用文档附录 D 的评分量表盲评）。
 - 可移植性：同一份 SYSTEM_PROMPT 在 Claude / GPT / Gemini / Kimi / DeepSeek 五个主流模型上的执行差异 ≤ 10%（同一份输入下输出的硬约束命中率方差）。
 - 覆盖度：覆盖实证论文 12 个常见章节（摘要 / 引言 / 文献综述 / 假设 / 数据 / 模型 / 基准 / 机制 / 异质性 / 稳健性 / 讨论 / 结论），每章都有差异化策略和案例。
@@ -61,11 +61,11 @@
 
 第一个非目标是**生成型降重**。本 skill 不替用户写论文，只对用户已经有的初稿做改写。任何"帮我写一段关于 X 的引言"的请求都应回退到用户的写作 skill，而不是由本 skill 凭空生成。
 
-第二个非目标是**学术不端辅助**。完全 AI 生成、零人类输入、希望零改动通过检测的请求不在适用范围内。SKILL.md 与 SYSTEM_PROMPT 的开头必须显式声明"学术诚信优先于检测率"——这条声明被 `48-copaper-ai-chinese-de-aigc` 和 `humanizer-academic-zh-main` 同时反复强调。
+第二个非目标是**学术不端辅助**。完全 AI 生成、零人类输入、希望零改动通过检测的请求不在适用范围内。SKILL.md 与 SYSTEM_PROMPT 的开头必须显式声明"学术诚信优先于检测率"——这条声明被 `skills/48-copaper-ai-chinese-de-aigc` 和 `skills/humanizer-academic-zh-main` 同时反复强调。
 
-第三个非目标是**英文学术写作**。已有 `44-matsuikentaro1-humanizer_academic` 覆盖英文医学论文场景，本 skill 与之互补而非替代；双语论文场景下用户应同时使用两个 skill。
+第三个非目标是**英文学术写作**。已有 `skills/44-matsuikentaro1-humanizer_academic` 覆盖英文医学论文场景，本 skill 与之互补而非替代；双语论文场景下用户应同时使用两个 skill。
 
-第四个非目标是**社交/小说/营销文本**。`49-voidborne-d-humanize-chinese` 已经覆盖了通用文本与小说，本 skill 专注学术，不做风格扩展。
+第四个非目标是**社交/小说/营销文本**。`skills/49-voidborne-d-humanize-chinese` 已经覆盖了通用文本与小说，本 skill 专注学术，不做风格扩展。
 
 ---
 
@@ -77,7 +77,7 @@
 
 **用户 B — 用 AI 辅助起草的青年学者**。习惯让 ChatGPT/Claude/通义出第一稿，然后自己改。改写过的版本仍然带有强烈的 AI 文本统计特征（四字套话、整齐并列、机械连接词），他们想把这些痕迹彻底洗掉，但又不能像降重一样毁坏论文的学术质感。
 
-**用户 C — 期刊编辑 / 论文导师**。需要快速识别投稿/学生论文中的 AI 痕迹，给出可执行的修改清单——他们要的是 detect 模式（只标不改），把决策权留给作者。这部分用户对应 `47-conorbronsdon-avoid-ai-writing` 设计的 detect-only 模式。
+**用户 C — 期刊编辑 / 论文导师**。需要快速识别投稿/学生论文中的 AI 痕迹，给出可执行的修改清单——他们要的是 detect 模式（只标不改），把决策权留给作者。这部分用户对应 `skills/47-conorbronsdon-avoid-ai-writing` 设计的 detect-only 模式。
 
 ### 3.2 典型场景
 
@@ -103,7 +103,7 @@
 
 **纳入但谨慎处理：** 翻译稿（英文论文的中文版）。这类文本会带有"翻译腔"，与"AI 腔"有交叉但不重合，本 skill 只处理 AI 腔部分，不主动处理翻译腔。
 
-**不纳入：** 营销文案、新闻稿、小说、社交媒体（这些场景应使用 `49-voidborne-d-humanize-chinese` 或 `Humanizer-zh-main`）；英文论文（应使用 `44-matsuikentaro1-humanizer_academic`）；公文/政府报告（需要专门 skill）。
+**不纳入：** 营销文案、新闻稿、小说、社交媒体（这些场景应使用 `skills/49-voidborne-d-humanize-chinese` 或 `skills/Humanizer-zh-main`）；英文论文（应使用 `skills/44-matsuikentaro1-humanizer_academic`）；公文/政府报告（需要专门 skill）。
 
 ### 4.2 核心功能模块
 
@@ -113,15 +113,15 @@
 
 #### F2 — 五步闭环工作流
 
-定位扫描 → 诊断分类（按段落功能分类）→ 差异化改写（含分章节策略）→ 多维自评 → 二次复查。这是 `48-copaper-ai-chinese-de-aigc` 验证过的标准工作流，本 skill 直接采用，不重新发明。
+定位扫描 → 诊断分类（按段落功能分类）→ 差异化改写（含分章节策略）→ 多维自评 → 二次复查。这是 `skills/48-copaper-ai-chinese-de-aigc` 验证过的标准工作流，本 skill 直接采用，不重新发明。
 
 #### F3 — 硬约束 + 噪声预算
 
-借自 `humanizer-zh-academic-main`。**硬约束**指"命中即必须修复"的红线规则（如全文 0 处"具有重要意义"类泛化结尾），**噪声预算**指"每千字保留 2-3 处轻微 AI 特征"的反向约束——后者是为了防止改得过干净反而触发"过度均质化"检测。这两条机制在原 skill 中是配对出现的，蒸馏版必须同时保留。
+借自 `skills/humanizer-zh-academic-main`。**硬约束**指"命中即必须修复"的红线规则（如全文 0 处"具有重要意义"类泛化结尾），**噪声预算**指"每千字保留 2-3 处轻微 AI 特征"的反向约束——后者是为了防止改得过干净反而触发"过度均质化"检测。这两条机制在原 skill 中是配对出现的，蒸馏版必须同时保留。
 
 #### F4 — 多维评分卡
 
-融合 `48-copaper`（5 维：具体性 / 节奏性 / 谨慎性 / 隐衔接 / 研究者语气）和 `humanizer-zh-academic-main`（6 维：直接性 / 节奏 / 真实性 / 信息密度 / 学术规范 / 抗检测性）的评分体系，蒸馏为**统一 6 维加权评分卡**：
+融合 `48-copaper`（5 维：具体性 / 节奏性 / 谨慎性 / 隐衔接 / 研究者语气）和 `skills/humanizer-zh-academic-main`（6 维：直接性 / 节奏 / 真实性 / 信息密度 / 学术规范 / 抗检测性）的评分体系，蒸馏为**统一 6 维加权评分卡**：
 
 | 维度 | 定义 | 权重 |
 |---|---|---|
@@ -136,27 +136,27 @@
 
 #### F5 — 分章节差异化策略
 
-借自 `48-copaper-ai-chinese-de-aigc` 的分章节策略表。覆盖 12 个章节（摘要 / 引言 / 文献综述 / 假设 / 数据 / 模型 / 基准 / 机制 / 异质性 / 稳健性 / 讨论 / 结论），每章给出 AI 典型症状、改写红线、保留要素、骨架模板。
+借自 `skills/48-copaper-ai-chinese-de-aigc` 的分章节策略表。覆盖 12 个章节（摘要 / 引言 / 文献综述 / 假设 / 数据 / 模型 / 基准 / 机制 / 异质性 / 稳健性 / 讨论 / 结论），每章给出 AI 典型症状、改写红线、保留要素、骨架模板。
 
 #### F6 — 检测器映射
 
-借自 `48-copaper-ai-chinese-de-aigc` 的检测器对应表。skill 应支持用户显式指定目标检测器（知网 / 万方 / 维普 / Turnitin / GPTZero），并据此对 22 类模式做权重调整。
+借自 `skills/48-copaper-ai-chinese-de-aigc` 的检测器对应表。skill 应支持用户显式指定目标检测器（知网 / 万方 / 维普 / Turnitin / GPTZero），并据此对 22 类模式做权重调整。
 
 #### F7 — 双模式（detect / rewrite）
 
-借自 `47-conorbronsdon-avoid-ai-writing`。**detect 模式**只输出风险报告不动原文（场景 3）；**rewrite 模式**输出改写后的全文 + 改动说明（场景 1/2/4）。默认 rewrite，当用户说"只标不改 / detect / 给修改建议"时切到 detect。
+借自 `skills/47-conorbronsdon-avoid-ai-writing`。**detect 模式**只输出风险报告不动原文（场景 3）；**rewrite 模式**输出改写后的全文 + 改动说明（场景 1/2/4）。默认 rewrite，当用户说"只标不改 / detect / 给修改建议"时切到 detect。
 
 #### F8 — 上下文/语域档（profile）
 
-借自 `47-conorbronsdon-avoid-ai-writing` 的 context profiles 思路，按学术语域分四档：期刊论文 / 学位论文 / 研究报告 / 学术博客评论。每档对"第一人称容忍度、口语化容忍度、破折号密度、加粗容忍度"做不同的硬约束。
+借自 `skills/47-conorbronsdon-avoid-ai-writing` 的 context profiles 思路，按学术语域分四档：期刊论文 / 学位论文 / 研究报告 / 学术博客评论。每档对"第一人称容忍度、口语化容忍度、破折号密度、加粗容忍度"做不同的硬约束。
 
 #### F9 — 维普"冗余化"开关
 
-可选启用。当用户明确说"过维普"且首轮检测未通过时，自动开启 `humanize-cn/维普降AI.md` 的策略：动词短语扩展、加结构助词、整合括号、把字句、条件句口语化。注意这条策略与默认的"克制学术"策略冲突——所以默认关闭，仅在用户明确开启时启用。
+可选启用。当用户明确说"过维普"且首轮检测未通过时，自动开启 `skills/humanize-cn/维普降AI.md` 的策略：动词短语扩展、加结构助词、整合括号、把字句、条件句口语化。注意这条策略与默认的"克制学术"策略冲突——所以默认关闭，仅在用户明确开启时启用。
 
 #### F10 — 输出格式标准化
 
-每次输出固定四段结构：① AI 痕迹定位报告（表格） ② 改写后正文 ③ 主要改动说明 ④ 二次复查与残留风险。这是综合 `47-conorbronsdon`（四节）、`humanizer-academic-zh-main`（三节）、`48-copaper`（结构化报告）的最大共识形态。
+每次输出固定四段结构：① AI 痕迹定位报告（表格） ② 改写后正文 ③ 主要改动说明 ④ 二次复查与残留风险。这是综合 `47-conorbronsdon`（四节）、`skills/humanizer-academic-zh-main`（三节）、`48-copaper`（结构化报告）的最大共识形态。
 
 ---
 
@@ -166,7 +166,7 @@
 
 接受三类输入：（a）完整论文文本（粘贴或附件）；（b）单段或单章节文本；（c）以"原文 + 期望改写方向"形式提供的带指令文本。
 
-可选输入参数包含：检测器（知网 / 万方 / 维普 / Turnitin / GPTZero / 通用）、语域档（期刊 / 学位 / 报告 / 博客）、模式（detect / rewrite）、章节标签（摘要 / 引言 / ...）、字数控制（"控制在原文 ±10%"，借自 `humanize-cn/降AI率.md`）、维普冗余开关（默认关）。
+可选输入参数包含：检测器（知网 / 万方 / 维普 / Turnitin / GPTZero / 通用）、语域档（期刊 / 学位 / 报告 / 博客）、模式（detect / rewrite）、章节标签（摘要 / 引言 / ...）、字数控制（"控制在原文 ±10%"，借自 `skills/humanize-cn/降AI率.md`）、维普冗余开关（默认关）。
 
 ### 5.2 输出（rewrite 模式）
 
@@ -190,18 +190,18 @@
 
 | 编号 | 源 skill / prompt | 语言 | 场景定位 | 核心贡献 | 蒸馏取舍 |
 |---|---|---|---|---|---|
-| 1 | `44-matsuikentaro1-humanizer_academic` | EN | 英文医学学术 | 25 类英文学术模式，em dash 零容忍，hedge 多层细分 | **借鉴**：模式分类法、em dash 严格处理、双层 hedge 区分；**不直接搬运**英文具体词表 |
-| 2 | `45-stephenturner-skill-deslop` | EN | 英文科学/通用 | 10 核心规则 + 5 维评分；提供 references/ 多文件组织 | **借鉴**：references/ 目录结构、5 维评分的命名法 |
-| 3 | `46-hardikpandya-stop-slop` | EN | 英文通用散文 | 8 核心规则 + 5 维评分（直接性/节奏/信任/真实/精炼） | **借鉴**：5 维命名；**不搬**全部规则（部分与学术语域冲突，如"放弃所有副词"） |
-| 4 | `47-conorbronsdon-avoid-ai-writing` | EN | 英文通用，含 detect 模式 | 三 Tier 词表、严重度 P0/P1/P2、上下文 profile、detect/rewrite 双模式、self-reference escape hatch | **核心借鉴**：Tier 分级思想、双模式、profile 思想、二次复查（second-pass audit） |
-| 5 | `48-copaper-ai-chinese-de-aigc` | CN | 中文学术（实证论文） | 中文 AI 五大结构性特征、17 类模式、五步闭环、分章节策略表、12 案例、检测器映射 | **核心骨架**：模式分类、工作流、分章节策略、检测器映射全部直接采用 |
-| 6 | `49-voidborne-d-humanize-chinese` | CN | 中文通用 + 学术 + 长文本 | HC3 数据集统计校准、Cohen's d 信号强度、scene-aware LR、165 替换 + CiLin、CLI 工具 | **借鉴**：信号强度排序的实证依据（句长 CV / 短句占比 / 段落 CV 是最强信号）、scene 分档思想 |
-| 7 | `Humanizer-zh-main` | CN | 中文通用（翻译自英文 blader） | 24 类通用模式 + 5 维评分（直接性/节奏/信任/真实/精炼） | **取**通用层模式作交叉验证；**不直接搬**通用语域偏口语的策略 |
-| 8 | `humanize-cn/降AI率.md` | CN | 中文论文 | 5 规则：词汇降维、句法冗余化、逻辑松散化、节奏慢速化、冗余中精炼 | **冲突项**：降维/冗余化策略与学术克制冲突 → 仅作为"维普冗余化开关"（F9）的可选策略保留 |
-| 9 | `humanize-cn/维普降AI.md` | CN | 中文（专门过维普） | 增加冗余与解释性、系统替换、括号整合、把字句、条件口语化 | **核心**作为 F9"维普冗余化开关"的具体策略来源 |
-| 10 | `humanize-cn/降ai.md` | CN | 中文通用（Humanizer Pro 风格） | 强调"高困惑度 + 高突发性"、人类不完美性 | **借鉴**：高突发性（句长方差）已被 F4 节奏性维度覆盖；不直接搬"高困惑度"（学术语域不适用） |
-| 11 | `humanizer-academic-zh-main` | CN | 中文学术 | 25 类 AI 模式、独立 SYSTEM_PROMPT、保留中文语感、术语稳定性 | **核心借鉴**：术语稳定性原则、保留中文语感、独立 SYSTEM_PROMPT 形态 |
-| 12 | `humanizer-zh-academic-main` | CN | 中文学术 | 16 模式 + 7 硬约束 + SOP + 6 维评分（含抗检测性）+ 噪声预算 + 文体标定 + 自检清单 | **核心骨架**：硬约束、噪声预算、6 维评分、文体标定全部采用 |
+| 1 | `skills/44-matsuikentaro1-humanizer_academic` | EN | 英文医学学术 | 25 类英文学术模式，em dash 零容忍，hedge 多层细分 | **借鉴**：模式分类法、em dash 严格处理、双层 hedge 区分；**不直接搬运**英文具体词表 |
+| 2 | `skills/45-stephenturner-skill-deslop` | EN | 英文科学/通用 | 10 核心规则 + 5 维评分；提供 references/ 多文件组织 | **借鉴**：references/ 目录结构、5 维评分的命名法 |
+| 3 | `skills/46-hardikpandya-stop-slop` | EN | 英文通用散文 | 8 核心规则 + 5 维评分（直接性/节奏/信任/真实/精炼） | **借鉴**：5 维命名；**不搬**全部规则（部分与学术语域冲突，如"放弃所有副词"） |
+| 4 | `skills/47-conorbronsdon-avoid-ai-writing` | EN | 英文通用，含 detect 模式 | 三 Tier 词表、严重度 P0/P1/P2、上下文 profile、detect/rewrite 双模式、self-reference escape hatch | **核心借鉴**：Tier 分级思想、双模式、profile 思想、二次复查（second-pass audit） |
+| 5 | `skills/48-copaper-ai-chinese-de-aigc` | CN | 中文学术（实证论文） | 中文 AI 五大结构性特征、17 类模式、五步闭环、分章节策略表、12 案例、检测器映射 | **核心骨架**：模式分类、工作流、分章节策略、检测器映射全部直接采用 |
+| 6 | `skills/49-voidborne-d-humanize-chinese` | CN | 中文通用 + 学术 + 长文本 | HC3 数据集统计校准、Cohen's d 信号强度、scene-aware LR、165 替换 + CiLin、CLI 工具 | **借鉴**：信号强度排序的实证依据（句长 CV / 短句占比 / 段落 CV 是最强信号）、scene 分档思想 |
+| 7 | `skills/Humanizer-zh-main` | CN | 中文通用（翻译自英文 blader） | 24 类通用模式 + 5 维评分（直接性/节奏/信任/真实/精炼） | **取**通用层模式作交叉验证；**不直接搬**通用语域偏口语的策略 |
+| 8 | `skills/humanize-cn/降AI率.md` | CN | 中文论文 | 5 规则：词汇降维、句法冗余化、逻辑松散化、节奏慢速化、冗余中精炼 | **冲突项**：降维/冗余化策略与学术克制冲突 → 仅作为"维普冗余化开关"（F9）的可选策略保留 |
+| 9 | `skills/humanize-cn/维普降AI.md` | CN | 中文（专门过维普） | 增加冗余与解释性、系统替换、括号整合、把字句、条件口语化 | **核心**作为 F9"维普冗余化开关"的具体策略来源 |
+| 10 | `skills/humanize-cn/降ai.md` | CN | 中文通用（Humanizer Pro 风格） | 强调"高困惑度 + 高突发性"、人类不完美性 | **借鉴**：高突发性（句长方差）已被 F4 节奏性维度覆盖；不直接搬"高困惑度"（学术语域不适用） |
+| 11 | `skills/humanizer-academic-zh-main` | CN | 中文学术 | 25 类 AI 模式、独立 SYSTEM_PROMPT、保留中文语感、术语稳定性 | **核心借鉴**：术语稳定性原则、保留中文语感、独立 SYSTEM_PROMPT 形态 |
+| 12 | `skills/humanizer-zh-academic-main` | CN | 中文学术 | 16 模式 + 7 硬约束 + SOP + 6 维评分（含抗检测性）+ 噪声预算 + 文体标定 + 自检清单 | **核心骨架**：硬约束、噪声预算、6 维评分、文体标定全部采用 |
 
 > **说明**：编号 8/9/10 是用户的本地 prompt 文件（非 GitHub 开源 skill），但同样作为蒸馏对象处理；其中 8 和 11/12 存在策略冲突，处理方式见 F9。
 
@@ -236,23 +236,23 @@
 差异点都是"策略对立"或"覆盖偏移"，下表列出影响蒸馏决策的几条关键差异：
 
 **差异 1 · 拉长 vs. 删除**
-- `humanize-cn/降AI率.md`、`humanize-cn/维普降AI.md` 主张：把短句拉长、词汇降维、加结构助词。
-- `humanizer-zh-academic-main`、`humanizer-academic-zh-main` 主张：删除冗余套话、保持术语稳定、不机械删除有语感的助词。
+- `skills/humanize-cn/降AI率.md`、`skills/humanize-cn/维普降AI.md` 主张：把短句拉长、词汇降维、加结构助词。
+- `skills/humanizer-zh-academic-main`、`skills/humanizer-academic-zh-main` 主张：删除冗余套话、保持术语稳定、不机械删除有语感的助词。
 - **蒸馏决策**：默认走后者（学术克制），把前者作为可选 **F9 维普冗余化开关**。当用户明确说"过维普且首轮不达标"时启用。两套策略不应混用。
 
 **差异 2 · 同义词替换 vs. 术语稳定**
-- `humanize-cn/降ai.md` 主张"高困惑度"（用更具体甚至个性词替换平庸通用词）。
-- `humanizer-academic-zh-main` 主张"术语稳定"（同一概念用同一术语，避免无意义的同义替换）。
+- `skills/humanize-cn/降ai.md` 主张"高困惑度"（用更具体甚至个性词替换平庸通用词）。
+- `skills/humanizer-academic-zh-main` 主张"术语稳定"（同一概念用同一术语，避免无意义的同义替换）。
 - **蒸馏决策**：在**学术语域**下，术语稳定优先；高困惑度只在词汇是"AI 高频词"时启用替换。
 
 **差异 3 · "我们"用还是不用**
-- `Humanizer-zh-main`、`humanize-cn/降ai.md` 主张多用第一人称增加人味。
-- `humanizer-academic-zh-main` 主张"少用'本文/本研究/笔者'，能用客观句式就不强加"。
+- `skills/Humanizer-zh-main`、`skills/humanize-cn/降ai.md` 主张多用第一人称增加人味。
+- `skills/humanizer-academic-zh-main` 主张"少用'本文/本研究/笔者'，能用客观句式就不强加"。
 - **蒸馏决策**：F8 上下文档区分。期刊论文档少用，学位论文档可用"笔者"，学术博客可用"我"。每段不超过 1 次。
 
 **差异 4 · 鼓励反问 / 跳跃 vs. 学术正式**
-- `humanize-cn/降ai.md` 主张允许反问、隐喻、个人情绪插入语。
-- `humanizer-zh-academic-main` 主张克制、避免抒情/宣传化。
+- `skills/humanize-cn/降ai.md` 主张允许反问、隐喻、个人情绪插入语。
+- `skills/humanizer-zh-academic-main` 主张克制、避免抒情/宣传化。
 - **蒸馏决策**：反问可作为机制章/异质性章的"开篇问句"策略（来自 48 案例 8、9），但不在文献综述/讨论章使用。隐喻和情感插入语不采用。
 
 **差异 5 · 模式数 17 vs. 25 vs. 24 vs. 16**
@@ -260,8 +260,8 @@
 - **蒸馏决策**：合并去重后取 **22 类**作为新 skill 的核心模式数（详见附录 B 的并表），覆盖五个层面：词汇层 5 类 + 句法层 4 类 + 篇章层 5 类 + 语气层 3 类 + 结构层 2 类 + 风格层 3 类。
 
 **差异 6 · 评分维度 5 维 vs. 6 维 vs. 双评分**
-- 5 维方案（`46-hardik`、`45-stephen`、`Humanizer-zh-main`、`48-copaper`）。
-- 6 维含"抗检测性"（`humanizer-zh-academic-main`）。
+- 5 维方案（`46-hardik`、`45-stephen`、`skills/Humanizer-zh-main`、`48-copaper`）。
+- 6 维含"抗检测性"（`skills/humanizer-zh-academic-main`）。
 - 双评分（学术专用 + 通用）（`49-voidborne`）。
 - **蒸馏决策**：6 维（取 `humanizer-zh-academic` 的抗检测性维度 + 48 的五维实质），权重见 F4。
 
@@ -287,7 +287,7 @@ SYSTEM_PROMPT 文件应在不依赖任何工具调用的前提下，单独粘贴
 
 ### 7.2 可裁剪性
 
-借鉴 `humanizer-zh-academic-main` 提供精简版（SKILL.md ~400 行）与完整版（SKILL_full.md ~550 行）的做法。蒸馏版同样输出两档：
+借鉴 `skills/humanizer-zh-academic-main` 提供精简版（SKILL.md ~400 行）与完整版（SKILL_full.md ~550 行）的做法。蒸馏版同样输出两档：
 
 - 精简版：SKILL.md / SYSTEM_PROMPT.md ≤ 600 行，含 22 类模式骨架 + 工作流 + 评分卡 + 硬约束 + 噪声预算。
 - 完整版：references/ 目录下的扩展文件按需加载，含分章节策略表、12 案例、Tier 词表、检测器映射、维普冗余化策略。
@@ -302,7 +302,7 @@ SYSTEM_PROMPT 应避免使用 Claude 专属表述（如"thinking blocks"、"syst
 
 ### 7.5 中文语感保留
 
-借自 `humanizer-academic-zh-main`：润色不应变成机械删减。结构助词（之 / 所 / 之于）、动态助词（了 / 着 / 过）、语气承接词（这 / 那 / 即）若有助于维持句法关系或保持行文自然，应予保留。删除前问一次："这个词删了，句子是变干净还是变生硬？"
+借自 `skills/humanizer-academic-zh-main`：润色不应变成机械删减。结构助词（之 / 所 / 之于）、动态助词（了 / 着 / 过）、语气承接词（这 / 那 / 即）若有助于维持句法关系或保持行文自然，应予保留。删除前问一次："这个词删了，句子是变干净还是变生硬？"
 
 ---
 
@@ -391,7 +391,7 @@ SYSTEM_PROMPT 应避免使用 Claude 专属表述（如"thinking blocks"、"syst
 
 ## 10. 风险与缓解
 
-**风险 1 · 改得过干净反触发检测**：过度均质化是 `47-conorbronsdon`、`humanizer-zh-academic-main` 都警告过的反向陷阱。缓解：F3 噪声预算（每千字保留 2-3 处轻微 AI 特征）+ F4 抗检测性维度评分。
+**风险 1 · 改得过干净反触发检测**：过度均质化是 `47-conorbronsdon`、`skills/humanizer-zh-academic-main` 都警告过的反向陷阱。缓解：F3 噪声预算（每千字保留 2-3 处轻微 AI 特征）+ F4 抗检测性维度评分。
 
 **风险 2 · 跨检测器迁移失效**：不同检测器敏感模式不同，单一策略可能在 A 检测器有效在 B 检测器失效。缓解：F6 检测器映射 + 用户显式指定目标检测器 + F9 维普专属冗余化开关。
 
@@ -429,7 +429,7 @@ SYSTEM_PROMPT 应避免使用 Claude 专属表述（如"thinking blocks"、"syst
 
 需用户在评审本 PRD 时进一步确认的开放问题：
 
-第一，**Tier 词表**是否要提供一个明确的、可被搜索替换的中文 AI 高频词词表（参照 `47-conorbronsdon` 的三 Tier 词表 + `humanizer-academic-zh-main` 的优先/次要替换表 + `49-voidborne` 的 165 替换模式），还是只保留模式层面的描述？前者更工程化但容易引入"机械替换"问题。
+第一，**Tier 词表**是否要提供一个明确的、可被搜索替换的中文 AI 高频词词表（参照 `47-conorbronsdon` 的三 Tier 词表 + `skills/humanizer-academic-zh-main` 的优先/次要替换表 + `49-voidborne` 的 165 替换模式），还是只保留模式层面的描述？前者更工程化但容易引入"机械替换"问题。
 
 第二，**学科覆盖深度**。当前蒸馏案例库（来自 `48-copaper`）偏经济学/管理学实证论文，是否需要扩展到人文学科、自然科学（物理 / 生物 / 化学 / 工科）、医学等场景？每个学科的"研究者语气"是有差异的（医学论文很少用"我们"，经管论文则常见）。
 
@@ -445,18 +445,18 @@ SYSTEM_PROMPT 应避免使用 Claude 专属表述（如"thinking blocks"、"syst
 
 | 编号 | 路径 | 作者/出处 | 语言 | 行数（SKILL.md / 主文件） | 许可证 |
 |---|---|---|---|---|---|
-| 1 | `44-matsuikentaro1-humanizer_academic/` | matsuikentaro1 | EN | 504 | CC-BY-4.0（基于 Wikipedia Signs of AI writing） |
-| 2 | `45-stephenturner-skill-deslop/` | stephenturner | EN | ~131 + references/ | MIT |
-| 3 | `46-hardikpandya-stop-slop/` | Hardik Pandya | EN | ~69 + references/ | MIT |
-| 4 | `47-conorbronsdon-avoid-ai-writing/` | Conor Bronsdon | EN | ~481 | MIT |
-| 5 | `48-copaper-ai-chinese-de-aigc/` | CoPaper.AI · Stanford REAP | CN | 160 + 4 references | MIT |
-| 6 | `49-voidborne-d-humanize-chinese/` | voidborne | CN | ~301（v5.0）+ CLI scripts | （README 见仓库）|
-| 7 | `Humanizer-zh-main/` | 翻译自 blader/humanizer | CN | ~485 | MIT |
-| 8 | `humanize-cn/降AI率.md` | 用户本地 prompt | CN | ~67 | 用户私有 |
-| 9 | `humanize-cn/维普降AI.md` | 用户本地 prompt | CN | ~70 | 用户私有 |
-| 10 | `humanize-cn/降ai.md` | 用户本地 prompt | CN | ~28（Humanizer Pro 简版） | 用户私有 |
-| 11 | `humanizer-academic-zh-main/` | （含 SKILL.md + SYSTEM_PROMPT.md） | CN | ~282 + ~282 | MIT |
-| 12 | `humanizer-zh-academic-main/` | redbaronyyyyy-eng | CN | 414（精简）/ 554（完整） | MIT |
+| 1 | `skills/44-matsuikentaro1-humanizer_academic/` | matsuikentaro1 | EN | 504 | CC-BY-4.0（基于 Wikipedia Signs of AI writing） |
+| 2 | `skills/45-stephenturner-skill-deslop/` | stephenturner | EN | ~131 + references/ | MIT |
+| 3 | `skills/46-hardikpandya-stop-slop/` | Hardik Pandya | EN | ~69 + references/ | MIT |
+| 4 | `skills/47-conorbronsdon-avoid-ai-writing/` | Conor Bronsdon | EN | ~481 | MIT |
+| 5 | `skills/48-copaper-ai-chinese-de-aigc/` | CoPaper.AI · Stanford REAP | CN | 160 + 4 references | MIT |
+| 6 | `skills/49-voidborne-d-humanize-chinese/` | voidborne | CN | ~301（v5.0）+ CLI scripts | （README 见仓库）|
+| 7 | `skills/Humanizer-zh-main/` | 翻译自 blader/humanizer | CN | ~485 | MIT |
+| 8 | `skills/humanize-cn/降AI率.md` | 用户本地 prompt | CN | ~67 | 用户私有 |
+| 9 | `skills/humanize-cn/维普降AI.md` | 用户本地 prompt | CN | ~70 | 用户私有 |
+| 10 | `skills/humanize-cn/降ai.md` | 用户本地 prompt | CN | ~28（Humanizer Pro 简版） | 用户私有 |
+| 11 | `skills/humanizer-academic-zh-main/` | （含 SKILL.md + SYSTEM_PROMPT.md） | CN | ~282 + ~282 | MIT |
+| 12 | `skills/humanizer-zh-academic-main/` | redbaronyyyyy-eng | CN | 414（精简）/ 554（完整） | MIT |
 
 ---
 
@@ -563,7 +563,7 @@ SYSTEM_PROMPT 应避免使用 Claude 专属表述（如"thinking blocks"、"syst
 
 ## 附录 F · 噪声预算（蒸馏版）
 
-> 来自 `humanizer-zh-academic-main`，是新 skill 的反向约束，防止改得过干净反触发"过度均质化"检测。
+> 来自 `skills/humanizer-zh-academic-main`，是新 skill 的反向约束，防止改得过干净反触发"过度均质化"检测。
 
 每千字允许保留 2-3 处轻微 AI 特征作为自然噪声：
 
