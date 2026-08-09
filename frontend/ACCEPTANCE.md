@@ -3,6 +3,20 @@
 > 对应 PRD 第 6 章。✅ = 已实测通过；⚠️ = 已实现但存在已知限制；❌ = 仍缺失。
 > 当前轮为 **Runtime Architecture Audit Hardening（2026-06-27）**（见下一节）；其下保留 v1.7 / v1.6 / v1.5 / v1.4 / v1.3 / v1.2 / v1.1 / v1.0 / v0.9 / v0.8 / v0.7 / v0.6 / v0.5 / v0.4 / v0.3 / v0.2 历史记录以便追溯，标注以最新一轮为准。
 
+## 真实样本与外部证据门（当前 blocked）
+
+当前只有 `outputs/test-fixtures/light_field_control_ai_generated_v1.docx`，没有合法导出的外部检测器 CSV，也没有 5 份盲审。Mock 只演示工作流，本地启发式不等于外部检测器，故以下项均为 **❌ blocked**，并非通过：
+
+| 状态 | 验收项 | 当前证据 / 缺失原因 |
+| --- | --- | --- |
+| ❌ blocked | FA1 | [离线评估合同与运行说明](../outputs/evaluation/README.md)：少于 10 篇真实样本，不能作效果声明。 |
+| ❌ blocked | FA2 | [外部 detector 模板](../outputs/evaluation/external_detector_results.example.csv)：未提供至少 3 个检测器的合法 before/after 导出。 |
+| ❌ blocked | FA3 | [盲审模板](../outputs/evaluation/blind_review.example.csv)：未提供至少 5 份完整盲审。 |
+| ❌ blocked | FA4 | [评估器测试](../backend/tests/test_evidence_harness.py)：离线报告会列出百分点变化、均值、中位数、缺失值、样本量与置信范围；空模板输出 `release_gate=blocked`。 |
+| ❌ blocked | NFA3 | [样本清单合同](../outputs/evaluation/sample_manifest.example.csv)：当前尚无 10 个可追溯、授权样本及 SHA-256。 |
+| ❌ blocked | BA2 | [发布门实现](../backend/app/services/evidence.py)：没有真实、合法的 CSV 证据，不能将 Mock 或本地启发式当作外部结果。 |
+| ❌ blocked | BA3 | [CLI 实现](../backend/tools/evaluate_corpus.py)：只读取本地 CSV，不登录、调用或绕过外部检测器；真实证据到位后仍须独立审阅。 |
+
 ## Runtime Architecture Audit Hardening（2026-06-27）
 
 按 `docs/reviews/2026-06-27-agent-runtime-architecture-audit-and-claude-plan.md` 执行 P1/P2 加固。**本轮在宿主机 macOS 真实环境验收**（真实 `backend/.venv`、真实 `dist/`、真实 `:8000`，经 Desktop Commander 执行），非沙盒。未引入任何「保证通过检测」类文案；未泄漏 API Key 或 raw style_sample。工作树为既有脏改动（191 项），本轮只改与计划相关的文件，未做 `git reset`/`checkout`/回滚。
