@@ -5,14 +5,14 @@
 
 ## 真实样本与外部证据门（当前 blocked）
 
-当前只有 `outputs/test-fixtures/light_field_control_ai_generated_v1.docx`，没有合法导出的外部检测器 CSV，也没有 5 份盲审。Mock 只演示工作流，本地启发式不等于外部检测器，故以下项均为 **❌ blocked**，并非通过：
+当前没有 10 个已授权、可追溯 manifest 样本及完整的合法外部检测器 CSV 和有效盲审证据包。Mock 只演示工作流，本地启发式不等于外部检测器，故以下项均为 **❌ blocked**，并非通过：
 
 | 状态 | 验收项 | 当前证据 / 缺失原因 |
 | --- | --- | --- |
-| ❌ blocked | FA1 | [离线评估合同与运行说明](../outputs/evaluation/README.md)：少于 10 篇真实样本，不能作效果声明。 |
-| ❌ blocked | FA2 | [外部 detector 模板](../outputs/evaluation/external_detector_results.example.csv)：未提供至少 3 个检测器的合法 before/after 导出。 |
-| ❌ blocked | FA3 | [盲审模板](../outputs/evaluation/blind_review.example.csv)：未提供至少 5 份完整盲审。 |
-| ❌ blocked | FA4 | [评估器测试](../backend/tests/test_evidence_harness.py)：离线报告会列出百分点变化、均值、中位数、缺失值、样本量与置信范围；空模板输出 `release_gate=blocked`。 |
+| ❌ blocked | FA1 | [离线评估合同与运行说明](../outputs/evaluation/README.md)：少于 10 篇完整、唯一、SHA-256 可校验的授权样本，不能作效果声明。 |
+| ❌ blocked | FA2 | [外部 detector 模板](../outputs/evaluation/external_detector_results.example.csv)：未提供至少 3 个检测器各覆盖全部 10 篇的合法、唯一 before/after 导出（ISO 时间和 http/https 证据链接）。 |
+| ❌ blocked | FA3 | [盲审模板](../outputs/evaluation/blind_review.example.csv)：未提供至少 5 份唯一、引用 manifest 且分数为有限数值的盲审。 |
+| ❌ blocked | FA4 | [评估器测试](../backend/tests/test_evidence_harness.py)：离线报告会逐 detector 和顶层逐论文列出百分点变化、均值、中位数、缺失值、样本量与置信范围；空模板输出 `release_gate=blocked`。 |
 | ❌ blocked | NFA3 | [样本清单合同](../outputs/evaluation/sample_manifest.example.csv)：当前尚无 10 个可追溯、授权样本及 SHA-256。 |
 | ❌ blocked | BA2 | [发布门实现](../backend/app/services/evidence.py)：没有真实、合法的 CSV 证据，不能将 Mock 或本地启发式当作外部结果。 |
 | ❌ blocked | BA3 | [CLI 实现](../backend/tools/evaluate_corpus.py)：只读取本地 CSV，不登录、调用或绕过外部检测器；真实证据到位后仍须独立审阅。 |

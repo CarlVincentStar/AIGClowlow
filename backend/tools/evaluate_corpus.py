@@ -20,19 +20,29 @@ def main() -> int:
         description="Summarize lawful external-detector CSV exports; never logs into or queries a detector."
     )
     parser.add_argument("--manifest", required=True, help="sample_manifest CSV")
-    parser.add_argument("--detector-results", required=True, help="external_detector_results CSV")
-    parser.add_argument("--blind-reviews", required=True, help="blind_review CSV")
-    parser.add_argument("--json-output", required=True, help="output JSON path")
-    parser.add_argument("--markdown-output", required=True, help="output Markdown path")
+    parser.add_argument("--detectors", "--detector-results", dest="detectors", required=True, help="external_detector_results CSV")
+    parser.add_argument("--blind-review", "--blind-reviews", dest="blind_review", required=True, help="blind_review CSV")
+    parser.add_argument("--out", help="directory for evidence_report.json and evidence_report.md")
+    parser.add_argument("--json-output", help="legacy JSON output path")
+    parser.add_argument("--markdown-output", help="legacy Markdown output path")
     args = parser.parse_args()
 
     try:
-        report = evaluate_evidence(args.manifest, args.detector_results, args.blind_reviews)
+        report = evaluate_evidence(args.manifest, args.detectors, args.blind_review)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    json_path = Path(args.json_output)
-    markdown_path = Path(args.markdown_output)
+    if args.out:
+        if args.json_output or args.markdown_output:
+            parser.error("--out cannot be combined with --json-output or --markdown-output")
+        output_directory = Path(args.out)
+        json_path = output_directory / "evidence_report.json"
+        markdown_path = output_directory / "evidence_report.md"
+    elif args.json_output and args.markdown_output:
+        json_path = Path(args.json_output)
+        markdown_path = Path(args.markdown_output)
+    else:
+        parser.error("provide --out or both --json-output and --markdown-output")
     json_path.parent.mkdir(parents=True, exist_ok=True)
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

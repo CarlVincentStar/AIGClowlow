@@ -230,7 +230,7 @@ Mock 模式与真实后端共享同一套 TypeScript 契约：前端内置 Mock 
 
 ### 外部证据发布门
 
-当前不能声称本工具降低任何外部检测率。Mock 仅演示流程，本地启发式仅辅助表达复核，均不能替代外部检测器。仓库当前仅含一个测试 DOCX，尚无合法导出的外部检测器 CSV 或 5 份盲审，故发布门为 **`blocked`**。真实样本与外部证据的填写合同、离线报告命令和缺失原因见 [outputs/evaluation/README.md](outputs/evaluation/README.md)；该 CLI 只读取用户合法导出的 CSV，绝不自动登录或绕过检测器限制。
+当前不能声称本工具降低任何外部检测率。Mock 仅演示流程，本地启发式仅辅助表达复核，均不能替代外部检测器。仓库尚无 10 个已授权、可追溯 manifest 样本及完整的合法检测器导出和有效盲审证据包，故发布门为 **`blocked`**。真实样本与外部证据的严格填写合同、离线报告命令和缺失原因见 [outputs/evaluation/README.md](outputs/evaluation/README.md)；该 CLI 只读取用户合法导出的 CSV，绝不自动登录或绕过检测器限制。
 
 - `ProviderA` 按 OpenAI 兼容 `/chat/completions` 实现；非 OpenAI 风格（自定义鉴权/字段）的供应商仍需按其文档改 `provider_a.py`。
 - PDF 仅做文本级解析，复杂版式（多栏、浮动图表）不保证还原。

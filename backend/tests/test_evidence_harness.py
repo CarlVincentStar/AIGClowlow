@@ -4,7 +4,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from app.services.evidence import evaluate_evidence
+import pytest
+
+from app.services.evidence import evaluate_evidence, render_markdown
 
 
 MANIFEST_HEADERS = ["sample_id", "origin_type", "field", "language", "source_sha256"]
@@ -95,6 +97,15 @@ def test_evidence_harness_aggregates_real_exports_by_detector(tmp_path):
     assert detector["median_percentage_point_change"] == 15.0
     assert detector["confidence_interval_95"] == [15.0, 15.0]
     assert all(row["percentage_point_change"] == 15.0 for row in detector["papers"])
+    paper = result["papers"]["paper-01"]
+    assert paper["sample_size"] == 3
+    assert paper["missing_value_count"] == 0
+    assert paper["mean_percentage_point_change"] == 15.0
+    assert paper["median_percentage_point_change"] == 15.0
+    assert paper["confidence_interval_95"] == [15.0, 15.0]
+    markdown = render_markdown(result)
+    assert "## Per-paper summaries" in markdown
+    assert "| paper-01 | 3 | 0 | 15.0 | 15.0 | 15.0 to 15.0 |" in markdown
 
 
 def test_evidence_harness_blocks_when_exports_and_reviews_are_below_threshold(tmp_path):
@@ -110,9 +121,9 @@ def test_evidence_harness_blocks_when_exports_and_reviews_are_below_threshold(tm
     result = evaluate_evidence(manifest, detector_results, blind_reviews)
 
     assert result["release_gate"] == "blocked"
-    assert "only 1/10 manifest samples" in result["missing_reasons"]
-    assert "only 0/3 external detectors" in result["missing_reasons"]
-    assert "only 0/5 blind reviews" in result["missing_reasons"]
+    assert "only 1/10 valid manifest samples" in result["missing_reasons"]
+    assert "only 0/3 complete external detectors" in result["missing_reasons"]
+    assert "only 0/5 valid unique blind reviews" in result["missing_reasons"]
     assert "no lawful external detector exports supplied" in result["missing_reasons"]
 
 
@@ -123,18 +134,16 @@ def test_cli_writes_json_and_markdown_for_template_files(tmp_path):
     _write_csv(manifest, MANIFEST_HEADERS, [])
     _write_csv(detector_results, DETECTOR_HEADERS, [])
     _write_csv(blind_reviews, REVIEW_HEADERS, [])
-    json_output = tmp_path / "report.json"
-    markdown_output = tmp_path / "report.md"
+    output_directory = tmp_path / "out"
 
     completed = subprocess.run(
         [
             sys.executable,
             "tools/evaluate_corpus.py",
             "--manifest", str(manifest),
-            "--detector-results", str(detector_results),
-            "--blind-reviews", str(blind_reviews),
-            "--json-output", str(json_output),
-            "--markdown-output", str(markdown_output),
+            "--detectors", str(detector_results),
+            "--blind-review", str(blind_reviews),
+            "--out", str(output_directory),
         ],
         cwd=Path(__file__).parents[1],
         check=True,
@@ -142,9 +151,116 @@ def test_cli_writes_json_and_markdown_for_template_files(tmp_path):
         capture_output=True,
     )
 
-    report = json.loads(json_output.read_text(encoding="utf-8"))
+    report = json.loads((output_directory / "evidence_report.json").read_text(encoding="utf-8"))
     assert report["release_gate"] == "blocked"
     assert "release_gate=blocked" in completed.stdout
-    markdown = markdown_output.read_text(encoding="utf-8")
+    markdown = (output_directory / "evidence_report.md").read_text(encoding="utf-8")
     assert "Release gate: **blocked**" in markdown
     assert "no lawful external detector exports supplied" in markdown
+    assert "## Per-paper summaries" in markdown
+
+
+def test_gate_blocks_manifest_rows_missing_required_values_or_hashes(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    _write_csv(
+        manifest,
+        MANIFEST_HEADERS,
+        [{"sample_id": f"paper-{index:02d}"} for index in range(1, 11)],
+    )
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    assert result["release_gate"] == "blocked"
+    assert any("manifest rows have missing required values" in reason for reason in result["missing_reasons"])
+    assert any("invalid source_sha256" in reason for reason in result["missing_reasons"])
+
+
+def test_gate_blocks_detectors_without_ten_complete_pairs(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    _write_csv(
+        detector_results,
+        DETECTOR_HEADERS,
+        [
+            {
+                "sample_id": "paper-01",
+                "detector": detector,
+                "measured_at": "2026-08-09T12:00:00Z",
+                "before_rate": "60",
+                "after_rate": "45",
+                "evidence_url": f"https://export.example/{detector}/paper-01",
+            }
+            for detector in ("detector-a", "detector-b", "detector-c")
+        ],
+    )
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    assert result["release_gate"] == "blocked"
+    assert "only 0/3 complete external detectors" in result["missing_reasons"]
+    assert any("detector-a has 1/10 complete paired samples" in reason for reason in result["missing_reasons"])
+    assert result["detectors"]["detector-a"]["confidence_interval_95"] == [None, None]
+
+
+def test_gate_blocks_duplicate_unknown_and_invalid_blind_reviews(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    _write_csv(
+        blind_reviews,
+        REVIEW_HEADERS,
+        [
+            {"sample_id": "paper-01", "reviewer_id": "reviewer-01", "before_score": "3", "after_score": "4", "notes": "valid"},
+            {"sample_id": "paper-01", "reviewer_id": "reviewer-01", "before_score": "3", "after_score": "4", "notes": "duplicate"},
+            {"sample_id": "unknown", "reviewer_id": "reviewer-02", "before_score": "3", "after_score": "4", "notes": "unknown sample"},
+            {"sample_id": "paper-02", "reviewer_id": "reviewer-03", "before_score": "not-a-number", "after_score": "4", "notes": "invalid score"},
+            {"sample_id": "paper-03", "reviewer_id": "reviewer-04", "before_score": "3", "after_score": "NaN", "notes": "non-finite score"},
+        ],
+    )
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    assert result["release_gate"] == "blocked"
+    assert result["blind_review_count"] == 1
+    assert any("duplicate blind review" in reason for reason in result["missing_reasons"])
+    assert any("blind reviews reference sample_id values absent from manifest" in reason for reason in result["missing_reasons"])
+    assert any("invalid blind review score" in reason for reason in result["missing_reasons"])
+
+
+def test_gate_blocks_duplicate_detector_rows_and_invalid_provenance(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    rows = list(csv.DictReader(detector_results.open(encoding="utf-8")))
+    rows.append(dict(rows[0]))
+    rows[1]["measured_at"] = "not-a-time"
+    rows[2]["evidence_url"] = "file:///not-an-export"
+    _write_csv(detector_results, DETECTOR_HEADERS, rows)
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    assert result["release_gate"] == "blocked"
+    assert any("duplicate detector rows" in reason for reason in result["missing_reasons"])
+    assert any("invalid measured_at" in reason for reason in result["missing_reasons"])
+    assert any("invalid evidence_url" in reason for reason in result["missing_reasons"])
+
+
+@pytest.mark.parametrize(
+    ("headers", "rows"),
+    [
+        (MANIFEST_HEADERS[::-1], []),
+        (MANIFEST_HEADERS + ["extra"], []),
+        (DETECTOR_HEADERS[::-1], []),
+        (DETECTOR_HEADERS + ["extra"], []),
+        (REVIEW_HEADERS[::-1], []),
+        (REVIEW_HEADERS + ["extra"], []),
+    ],
+)
+def test_csv_headers_must_exactly_match_contract_in_order(tmp_path, headers, rows):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    target = (
+        manifest
+        if headers[0] in {"sample_id", "source_sha256"} and "origin_type" in headers
+        else detector_results
+        if "detector" in headers
+        else blind_reviews
+    )
+    _write_csv(target, headers, rows)
+
+    with pytest.raises(ValueError, match="columns must exactly match"):
+        evaluate_evidence(manifest, detector_results, blind_reviews)
