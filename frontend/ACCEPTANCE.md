@@ -1,7 +1,25 @@
 # 验收清单（C-07）—— 前后端集成
 
 > 对应 PRD 第 6 章。✅ = 已实测通过；⚠️ = 已实现但存在已知限制；❌ = 仍缺失。
-> 当前轮为 **Runtime Architecture Audit Hardening（2026-06-27）**（见下一节）；其下保留 v1.7 / v1.6 / v1.5 / v1.4 / v1.3 / v1.2 / v1.1 / v1.0 / v0.9 / v0.8 / v0.7 / v0.6 / v0.5 / v0.4 / v0.3 / v0.2 历史记录以便追溯，标注以最新一轮为准。
+> 当前轮为 **v1.8 真实模式验收（2026-08-09）**；后续各版本段落为历史记录，状态与测试数量一律以本节和 [release readout](../outputs/evaluation/v1.8-release-readout.md) 为准。
+
+## v1.8 真实模式验收（2026-08-09）
+
+发布结论：**❌ blocked**。本地真实 HTTP 工作流和导出结构可用，但后端改写仍是 Mock，内容质量、真实 provider、外部证据门、配置页渐进披露与原生 radio 语义尚未达到 v1.8 完成定义。`effect-claim gate: blocked`。
+
+| 状态 | 验收面 | 本轮真实证据 |
+| --- | --- | --- |
+| ✅ | 后端全量 | `434 passed, 5 warnings in 7.44s`；warning 均来自 PyMuPDF/SWIG 依赖弃用。命令显式使用 `-c backend/pytest.ini`；遗漏该配置的根目录运行会额外出现 pytest-asyncio loop-scope 配置提示，不计入本轮结果。 |
+| ✅ | 前端全量 | 7 files / 10 tests；typecheck/build exit 0；Vite 40 modules、JS 244.89 kB（gzip 78.80 kB）。 |
+| ✅ | 依赖审计 | `npm audit --include=dev --audit-level=moderate`：0 vulnerabilities；PostCSS 8.5.26、Vitest 4.1.10、NanoID 3.3.18。 |
+| ⚠️ | 主夹具真实旅程 | `light_field_control_ai_generated_v1.docx` 在 1280×720 完成上传、诊断、Mock 改写、92 接受/1 拒绝、DOCX/TXT/ZIP 导出和删除；390×844 完成到结果页、0 接受/0 拒绝状态的导出和删除，未重复逐段决策。诚信弹窗完成键盘验收，其余配置/结果操作主要为指针操作。 |
+| ⚠️ | 桌面改写/决策结果 | 160 段中 93 done、61 protected、6 failed；桌面旅程 92 accepted、1 rejected。硬门禁保留了失败，但 Mock 对表格单元格追加重复套话，内容质量不通过。 |
+| ✅ | 导出结构 | 段落 115、表格 2、单元格 45、OMML 50、章节 1 在源/导出一致；ZIP 4 成员且完整。夹具无实际图片/超链接，不能外推其保真。 |
+| ⚠️ | 格式矩阵 | [可复现脚本](../backend/tools/acceptance_format_matrix.py)生成英文 DOCX、TXT、PDF、中文文件名和损坏 DOCX 并走真实 HTTP；格式/导出/删除可用，损坏 DOCX 返回明确 400；英文/PDF 的可改写段全部失败。 |
+| ✅ | 本轮代码修复 | 诚信 dialog 语义/焦点圈闭/Esc/焦点恢复与重新查看入口；诊断枚举中文化/未知值防泄露；依赖漏洞清零；证据 CSV/Markdown/URL/路径覆盖加固。 |
+| ❌ | 外部证据与效果声明 | 1/10 授权样本、0/3 外部检测器、0/5 盲审；不得声称降低任何外部检测率。 |
+
+证据目录：[v1.8-real-mode](../outputs/evaluation/v1.8-real-mode)；导出复核：[export-review.md](../outputs/evaluation/v1.8-real-mode/export-review.md)；格式矩阵：[format-matrix.md](../outputs/evaluation/v1.8-real-mode/format-matrix.md)；Figma 审查板已同步本轮 5 张截图和 `BLOCKED` 状态。
 
 ## 真实样本与外部证据门（当前 blocked）
 
@@ -9,11 +27,11 @@
 
 | 状态 | 验收项 | 当前证据 / 缺失原因 |
 | --- | --- | --- |
-| ❌ blocked | FA1 | [离线评估合同与运行说明](../outputs/evaluation/README.md)：尚无至少 10 篇完整、唯一、SHA-256 可校验的授权样本，不能作效果声明。 |
-| ❌ blocked | FA2 | [外部 detector 模板](../outputs/evaluation/external_detector_results.example.csv)：未提供至少 3 个检测器各覆盖全部有效 manifest 样本的合法、唯一 before/after 导出（ISO 时间和 http/https 证据链接）。 |
-| ❌ blocked | FA3 | [盲审模板](../outputs/evaluation/blind_review.example.csv)：未提供至少 5 份唯一、引用 manifest 且分数为有限数值的盲审。 |
-| ❌ blocked | FA4 | [评估器测试](../backend/tests/test_evidence_harness.py)：离线报告会逐 detector 和顶层逐论文列出百分点变化、均值、中位数、缺失值、样本量与置信范围；空模板输出 `release_gate=blocked`。 |
-| ❌ blocked | NFA3 | [样本清单合同](../outputs/evaluation/sample_manifest.example.csv)：当前尚无至少 10 个可追溯、授权样本及 SHA-256。 |
+| ❌ blocked | FA1 | [本轮样本清单](../outputs/evaluation/v1.8-real-mode/sample_manifest.csv)：仅 1/10 篇完整、唯一、SHA-256 可校验的授权测试夹具，不能作效果声明。 |
+| ❌ blocked | FA2 | [本轮外部 detector 可填写表](../outputs/evaluation/v1.8-real-mode/external_detector_results.csv)：0/3，未提供合法、唯一 before/after 导出。 |
+| ❌ blocked | FA3 | [本轮盲审可填写表](../outputs/evaluation/v1.8-real-mode/blind_review.csv)：0/5，尚无有效盲审。 |
+| ❌ blocked | FA4 | [本轮阻断报告](../outputs/evaluation/v1.8-real-mode/evidence-report/evidence_report.md)：离线报告逐 detector/论文聚合；当前明确 `release_gate=blocked`。 |
+| ❌ blocked | NFA3 | [样本清单合同](../outputs/evaluation/README.md)：当前只有 1 个可追溯授权样本，仍缺至少 9 个。 |
 | ❌ blocked | BA2 | [发布门实现](../backend/app/services/evidence.py)：没有真实、合法的 CSV 证据，不能将 Mock 或本地启发式当作外部结果。 |
 | ❌ blocked | BA3 | [CLI 实现](../backend/tools/evaluate_corpus.py)：只读取本地 CSV，不登录、调用或绕过外部检测器；真实证据到位后仍须独立审阅。 |
 

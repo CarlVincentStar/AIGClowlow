@@ -4,12 +4,25 @@
 
 本工具定位为写作辅助与语言润色，不保证规避任何检测系统。请遵守所在机构的学术规范，并对最终内容负责。
 
+## v1.8 真实模式验收（2026-08-09）
+
+当前发布判断：**工作流可用于本机 Mock 演示和导出复核，但 v1.8 发布仍为 blocked；`effect-claim gate: blocked`**。
+本轮前端以 `VITE_USE_MOCK=false` 连接真实 FastAPI，后端仍明确配置为 `mock`，因此验证的是 HTTP、存储、人工决策、导出与删除链路，不是第三方模型质量，也不是外部检测器效果。
+
+- 后端：`434 passed, 5 warnings in 7.44s`；5 条均为 PyMuPDF/SWIG 依赖弃用警告。验收命令显式使用 `-c backend/pytest.ini`；若从仓库根目录遗漏该配置，pytest-asyncio 还会提示 loop-scope 未配置，不能把那种运行当作本轮记录。
+- 前端：7 个测试文件、10 个测试通过；typecheck/build 通过；`npm audit --include=dev --audit-level=moderate` 为 0 漏洞。
+- 提供的中文 DOCX 在 1280×720 完成上传、诊断、Mock 改写、92 接受/1 拒绝、DOCX/TXT/ZIP 导出和删除；390×844 完成上传、诊断、改写、结果布局、未决状态导出和删除，但没有重复逐段决策。导出结构保持，Mock 对表格单元格加入重复套话，内容质量不通过。
+- 外部证据覆盖仅 `1/10` 授权样本、`0/3` 外部检测器、`0/5` 盲审，禁止声称降低任何外部检测率。
+- 真实 provider、英文/PDF 改写质量、渐进披露与原生 radio 语义仍需下一轮收口。
+
+完整结果、可复现命令与阻断项见 [v1.8 release readout](outputs/evaluation/v1.8-release-readout.md)；导出复核见 [real-mode export review](outputs/evaluation/v1.8-real-mode/export-review.md)。
+
 ## 一键启动
 
 推荐用根目录脚本 `start.sh`，无需 Docker，自动完成：创建后端虚拟环境并装依赖、生成缺失的 `.env`、同时拉起后端 FastAPI（:8000）与前端 Vite（:5173），按一次 `Ctrl-C` 同时停止前后端。
 
 ```bash
-cd /Users/qianfufu/Desktop/skills_distill
+cd /path/to/skills_distill
 ./start.sh              # 前端接真实后端（VITE_USE_MOCK=false）
 ./start.sh --mock       # 前端仅用内置 Mock（仍会启动后端备用）
 ./start.sh --no-front   # 只启动后端
@@ -29,7 +42,7 @@ cd /Users/qianfufu/Desktop/skills_distill
 无 `python3`/`node` 环境时，可只用 Docker 起后端：
 
 ```bash
-cd /Users/qianfufu/Desktop/skills_distill
+cd /path/to/skills_distill
 cp backend/.env.example backend/.env
 docker compose up --build backend
 # 接口文档：http://localhost:8000/docs
@@ -38,8 +51,8 @@ docker compose up --build backend
 ## 本地开发启动
 
 ```bash
-cd /Users/qianfufu/Desktop/skills_distill
-/Users/qianfufu/.local/bin/python3.11 -m venv backend/.venv
+cd /path/to/skills_distill
+python3.11 -m venv backend/.venv
 backend/.venv/bin/python -m pip install -r backend/requirements.txt
 cd backend
 .venv/bin/uvicorn app.main:app --reload
@@ -48,7 +61,7 @@ cd backend
 ## 测试
 
 ```bash
-cd /Users/qianfufu/Desktop/skills_distill/backend
+cd /path/to/skills_distill/backend
 .venv/bin/python -m pytest
 ```
 
@@ -57,7 +70,7 @@ cd /Users/qianfufu/Desktop/skills_distill/backend
 `./start.sh` 启动的后端默认不是 `--reload` 热更新模式。修改后端代码后，必须停止旧的 `:8000` / `:5173` 进程并重新启动，再做真实端口验收。验收前可检查 `http://localhost:8000/openapi.json` 是否包含当前版本新增字段，例如 `quality_report`。
 
 ```bash
-cd /Users/qianfufu/Desktop/skills_distill
+cd /path/to/skills_distill
 for pid in $(lsof -tiTCP:8000 -sTCP:LISTEN); do kill "$pid"; done
 for pid in $(lsof -tiTCP:5173 -sTCP:LISTEN); do kill "$pid"; done
 ./start.sh
@@ -74,7 +87,7 @@ curl -sS http://localhost:8000/openapi.json \
 `backend/tools/rewrite_smoke.py` 会先请求运行中后端的 `/openapi.json`，确认 `Segment.quality_report` 已出现在真实 HTTP schema 中；如果当前端口仍是旧进程，脚本会在上传前失败，避免用旧服务覆盖 smoke fixture。此外，写入 `outputs/test-fixtures/v0.5-rewrite-smoke-latest.json` 前会校验每段结果都带有非空 `quality_report`，否则同样直接失败。
 
 ```bash
-cd /Users/qianfufu/Desktop/skills_distill/backend
+cd /path/to/skills_distill/backend
 # mock（安全默认）
 .venv/bin/python tools/rewrite_smoke.py
 # 真实 provider（仅在你愿意消耗 API 调用时）
@@ -92,7 +105,7 @@ V0_5_RUN_REAL_PROVIDER=1 .venv/bin/python tools/rewrite_smoke.py
 （设 `HTTP_SMOKE_RUN_REAL=1` 可跳过切换，自担真实调用成本）。
 
 ```bash
-cd /Users/qianfufu/Desktop/skills_distill
+cd /path/to/skills_distill
 ./start.sh --no-front --no-open          # 一个终端启动后端
 backend/.venv/bin/python backend/tools/http_smoke.py   # 另一个终端跑烟测
 ```
@@ -230,12 +243,12 @@ Mock 模式与真实后端共享同一套 TypeScript 契约：前端内置 Mock 
 
 ### 外部证据发布门
 
-当前不能声称本工具降低任何外部检测率。Mock 仅演示流程，本地启发式仅辅助表达复核，均不能替代外部检测器。仓库尚无至少 10 个已授权、可追溯 manifest 样本及完整的合法检测器导出和有效盲审证据包，故发布门为 **`blocked`**。真实样本与外部证据的严格填写合同、离线报告命令和缺失原因见 [outputs/evaluation/README.md](outputs/evaluation/README.md)；该 CLI 只读取用户合法导出的 CSV，绝不自动登录或绕过检测器限制。
+当前不能声称本工具降低任何外部检测率。Mock 仅演示流程，本地启发式仅辅助表达复核，均不能替代外部检测器。本轮实测覆盖为 1/10 个授权样本、0/3 个外部检测器、0/5 份盲审，故发布门为 **`blocked`**。真实样本与外部证据的严格填写合同、离线报告命令和缺失原因见 [outputs/evaluation/README.md](outputs/evaluation/README.md)；本轮可填写表与阻断报告见 [outputs/evaluation/v1.8-real-mode](outputs/evaluation/v1.8-real-mode)。该 CLI 只读取用户合法导出的 CSV，绝不自动登录或绕过检测器限制。
 
 - `ProviderA` 按 OpenAI 兼容 `/chat/completions` 实现；非 OpenAI 风格（自定义鉴权/字段）的供应商仍需按其文档改 `provider_a.py`。
 - PDF 仅做文本级解析，复杂版式（多栏、浮动图表）不保证还原。
 - `docker compose` 是否可用取决于本机环境；无 Docker 时用「本地开发启动」。
-- 依赖安全：`npm audit --audit-level=moderate` 现为 **0 漏洞**。此前 `vite@^5.4.11`(→5.4.21) / `esbuild@0.21.5`
+- 依赖安全：`npm audit --include=dev --audit-level=moderate` 现为 **0 漏洞**。本轮实装 PostCSS 8.5.26、Vitest 4.1.10、间接依赖 NanoID 3.3.18，Vite 保持 8.1.0。此前 `vite@^5.4.11`(→5.4.21) / `esbuild@0.21.5`
   实测有 2 个 high：esbuild dev-server SSRF（GHSA-67mh-4wv8-2f99，经 vite 传递）与 vite 自身 `<=6.4.2` 的路径
   穿越等公告（仅 `vite@8` 可修）。已升级到 `vite@8.1.0` + `@vitejs/plugin-react@6.0.3`，并用 `overrides` 钉
   `esbuild@^0.28`（实装 0.28.1）；`npm run typecheck`/`npm run build`/vite dev server + `/api` 代理均回归通过。

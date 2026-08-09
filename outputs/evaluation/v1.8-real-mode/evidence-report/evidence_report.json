@@ -1,0 +1,36 @@
+{
+  "release_gate": "blocked",
+  "release_gate_note": "Blocked: the minimum lawful evidence package is incomplete or invalid.",
+  "sample_count": 1,
+  "detector_count": 0,
+  "blind_review_count": 0,
+  "thresholds": {
+    "minimum_samples": 10,
+    "minimum_detectors": 3,
+    "minimum_blind_reviews": 5
+  },
+  "missing_reasons": [
+    "only 1/10 valid manifest samples",
+    "only 0/3 complete external detectors",
+    "no lawful external detector exports supplied",
+    "only 0/5 valid unique blind reviews"
+  ],
+  "detectors": {},
+  "papers": {
+    "light-field-control-ai-generated-v1": {
+      "sample_id": "light-field-control-ai-generated-v1",
+      "sample_size": 0,
+      "missing_value_count": 0,
+      "missing_detectors": [],
+      "mean_percentage_point_change": null,
+      "median_percentage_point_change": null,
+      "confidence_interval_95": [
+        null,
+        null
+      ],
+      "detector_percentage_point_changes": {}
+    }
+  },
+  "blind_reviews": [],
+  "disclaimer": "This offline report only summarizes lawfully exported external-detector CSVs and blind reviews. It does not log into, query, or bypass any detector, and local heuristics or Mock output are not external evidence."
+}
