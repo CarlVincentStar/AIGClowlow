@@ -3,7 +3,7 @@
 
 import { useState } from "react";
 import { USING_MOCK } from "./api";
-import { IntegrityModal } from "./components/IntegrityNotice";
+import { IntegrityModal, IntegrityNoticeButton } from "./components/IntegrityNotice";
 import { Badge, cx } from "./components/ui";
 import type {
   ChangeDensity,
@@ -82,11 +82,14 @@ export default function App() {
               </p>
             </div>
           </div>
-          {USING_MOCK && (
-            <Badge tone="warning" className="shrink-0">
-              演示模式 · 内置 Mock
-            </Badge>
-          )}
+          <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+            <IntegrityNoticeButton />
+            {USING_MOCK && (
+              <Badge tone="warning" className="shrink-0">
+                演示模式 · 内置 Mock
+              </Badge>
+            )}
+          </div>
         </div>
       </header>
 
