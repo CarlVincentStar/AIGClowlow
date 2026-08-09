@@ -72,6 +72,7 @@ export const RISK_TAG_LABEL: Record<string, string> = {
   vague_attribution: "模糊归因",
   absolute_claim: "绝对化论断",
   theory_opening: "理论化开场",
+  low_sentence_burstiness: "句式节奏单一",
 };
 
 export function enumLabel(
@@ -79,8 +80,7 @@ export function enumLabel(
   labels: Record<string, string>,
   category: "章节" | "风险",
 ): string {
-  const label = labels[value];
-  if (label) return label;
+  if (Object.prototype.hasOwnProperty.call(labels, value)) return labels[value];
 
   if (import.meta.env.DEV) console.warn(`未识别的${category}枚举：${value}`);
   return "未识别";

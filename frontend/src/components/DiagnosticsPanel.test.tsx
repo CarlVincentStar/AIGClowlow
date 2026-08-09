@@ -37,6 +37,7 @@ const diagnostics: DocumentDiagnostics = {
     vague_attribution: 5,
     absolute_claim: 6,
     theory_opening: 7,
+    low_sentence_burstiness: 8,
   },
   recommended_strength: "standard",
   recommended_preset: "scientific_paper",
@@ -80,6 +81,7 @@ describe("DiagnosticsPanel metric labels", () => {
     expect(within(riskMetrics!).getByText("模糊归因 · 5")).toBeVisible();
     expect(within(riskMetrics!).getByText("绝对化论断 · 6")).toBeVisible();
     expect(within(riskMetrics!).getByText("理论化开场 · 7")).toBeVisible();
+    expect(within(riskMetrics!).getByText("句式节奏单一 · 8")).toBeVisible();
 
     expect(
       screen.queryByText(
@@ -94,7 +96,12 @@ describe("DiagnosticsPanel metric labels", () => {
       <DiagnosticsPanel
         diagnostics={{
           ...diagnostics,
-          section_counts: { ...diagnostics.section_counts, future_section_kind: 2 },
+          section_counts: Object.fromEntries([
+            ...Object.entries(diagnostics.section_counts),
+            ["future_section_kind", 2],
+            ["__proto__", 4],
+            ["constructor", 5],
+          ]),
           risk_counts: { ...diagnostics.risk_counts, "future-risk-tag": 3 },
         }}
         onUseRecommended={vi.fn()}
@@ -103,8 +110,12 @@ describe("DiagnosticsPanel metric labels", () => {
 
     expect(screen.getByText("未识别 · 2")).toBeVisible();
     expect(screen.getByText("未识别 · 3")).toBeVisible();
-    expect(screen.queryByText(/future_section_kind|future-risk-tag/)).not.toBeInTheDocument();
+    expect(screen.getByText("未识别 · 4")).toBeVisible();
+    expect(screen.getByText("未识别 · 5")).toBeVisible();
+    expect(screen.queryByText(/future_section_kind|future-risk-tag|__proto__|constructor/)).not.toBeInTheDocument();
     expect(warn).toHaveBeenCalledWith("未识别的章节枚举：future_section_kind");
     expect(warn).toHaveBeenCalledWith("未识别的风险枚举：future-risk-tag");
+    expect(warn).toHaveBeenCalledWith("未识别的章节枚举：__proto__");
+    expect(warn).toHaveBeenCalledWith("未识别的章节枚举：constructor");
   });
 });
