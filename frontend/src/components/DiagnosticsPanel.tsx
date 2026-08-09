@@ -7,6 +7,22 @@ interface Props {
   onUseRecommended: (strength: Strength) => void;
 }
 
+const SECTION_LABELS: Record<string, string> = {
+  abstract: "摘要",
+  conclusion: "结论",
+  introduction: "引言",
+  model: "模型与方法",
+  unknown: "未识别章节",
+};
+
+const RISK_LABELS: Record<string, string> = {
+  explicit_connector: "显式连接词",
+  four_char_cliche: "套语化四字词",
+  low_risk_scientific_fact: "低风险科学事实",
+  ordered_triplet: "连续列举",
+  vague_attribution: "模糊归因",
+};
+
 export function DiagnosticsPanel({ diagnostics, onUseRecommended }: Props) {
   return (
     <Panel className="space-y-4">
@@ -43,8 +59,8 @@ export function DiagnosticsPanel({ diagnostics, onUseRecommended }: Props) {
       )}
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Metric title="章节识别" values={diagnostics.section_counts} />
-        <Metric title="风险标签" values={diagnostics.risk_counts} />
+        <Metric title="章节识别" values={diagnostics.section_counts} labels={SECTION_LABELS} />
+        <Metric title="风险标签" values={diagnostics.risk_counts} labels={RISK_LABELS} />
       </div>
     </Panel>
   );
@@ -69,7 +85,15 @@ function Stat({
   );
 }
 
-function Metric({ title, values }: { title: string; values: Record<string, number> }) {
+function Metric({
+  title,
+  values,
+  labels,
+}: {
+  title: string;
+  values: Record<string, number>;
+  labels: Record<string, string>;
+}) {
   const rows = Object.entries(values).slice(0, 6);
   return (
     <div className="rounded-lg bg-slate-50 p-3">
@@ -80,11 +104,19 @@ function Metric({ title, values }: { title: string; values: Record<string, numbe
         <div className="flex flex-wrap gap-1.5">
           {rows.map(([key, value]) => (
             <Badge key={key} tone="neutral">
-              {key} · {value}
+              {formatMetricLabel(key, labels)} · {value}
             </Badge>
           ))}
         </div>
       )}
     </div>
   );
+}
+
+function formatMetricLabel(key: string, labels: Record<string, string>): string {
+  const knownLabel = labels[key];
+  if (knownLabel) return knownLabel;
+
+  const readableKey = key.trim().replace(/[_-]+/g, " ").replace(/\s+/g, " ").slice(0, 64);
+  return `其他（${readableKey || "未命名"}）`;
 }
