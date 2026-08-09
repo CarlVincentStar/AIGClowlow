@@ -7,7 +7,6 @@ user has lawfully exported; Mock output and local heuristics are not evidence.
 from __future__ import annotations
 
 import csv
-import html
 import math
 import re
 from datetime import datetime
@@ -28,19 +27,19 @@ AUTHORIZED_ORIGIN_TYPES = frozenset(
     {"authorized_test_fixture", "user_authorized", "licensed_corpus", "public_domain"}
 )
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_SENSITIVE_QUERY_PARAMETERS = frozenset(
+_SENSITIVE_PARAMETER_SUFFIXES = frozenset(
     {
         "token",
-        "api_key",
         "apikey",
         "key",
-        "access_token",
+        "accesstoken",
         "auth",
         "authorization",
         "password",
         "secret",
         "credential",
         "credentials",
+        "signature",
         "session",
         "sessionid",
         "cookie",
@@ -98,17 +97,29 @@ def _valid_evidence_url(value: str | None) -> bool:
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
-    query_keys = {key.casefold() for key, _ in parse_qsl(parsed.query, keep_blank_values=True)}
-    return not bool(query_keys & _SENSITIVE_QUERY_PARAMETERS)
+    parameter_keys = {
+        re.sub(r"[^a-z0-9]", "", key.casefold())
+        for component in (parsed.query, parsed.fragment)
+        for key, _ in parse_qsl(component, keep_blank_values=True)
+    }
+    return not any(
+        key.endswith(suffix)
+        for key in parameter_keys
+        for suffix in _SENSITIVE_PARAMETER_SUFFIXES
+    )
 
 
 def _markdown_text(value: Any) -> str:
-    """Make untrusted CSV labels safe for one Markdown line/cell."""
+    """Restrict untrusted CSV labels to a non-active Markdown character set."""
     text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value))
     text = re.sub(r"\s+", " ", text).strip()
+    text = "".join(
+        character if character.isalnum() or character in " ._:-,=" else "_"
+        for character in text
+    )
     if len(text) > _MAX_MARKDOWN_TEXT_LENGTH:
         text = text[: _MAX_MARKDOWN_TEXT_LENGTH - 1] + "…"
-    return html.escape(text, quote=False).replace("|", r"\|")
+    return text
 
 
 def _round(value: float | None) -> float | None:

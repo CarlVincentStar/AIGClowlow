@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 # Running a file under ``tools/`` makes that directory sys.path[0]; add the
@@ -13,6 +15,29 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.services.evidence import evaluate_evidence, render_markdown
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically replace one report file using a sibling temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
 
 
 def main() -> int:
@@ -27,11 +52,6 @@ def main() -> int:
     parser.add_argument("--markdown-output", help="legacy Markdown output path")
     args = parser.parse_args()
 
-    try:
-        report = evaluate_evidence(args.manifest, args.detectors, args.blind_review)
-    except (OSError, ValueError) as exc:
-        parser.error(str(exc))
-
     if args.out:
         if args.json_output or args.markdown_output:
             parser.error("--out cannot be combined with --json-output or --markdown-output")
@@ -45,10 +65,21 @@ def main() -> int:
         parser.error("provide --out or both --json-output and --markdown-output")
     if json_path.resolve() == markdown_path.resolve():
         parser.error("JSON and Markdown outputs must be different files")
-    json_path.parent.mkdir(parents=True, exist_ok=True)
-    markdown_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    markdown_path.write_text(render_markdown(report), encoding="utf-8")
+    input_paths = {
+        Path(args.manifest).resolve(),
+        Path(args.detectors).resolve(),
+        Path(args.blind_review).resolve(),
+    }
+    if json_path.resolve() in input_paths or markdown_path.resolve() in input_paths:
+        parser.error("report outputs must not overwrite an input CSV")
+
+    try:
+        report = evaluate_evidence(args.manifest, args.detectors, args.blind_review)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+    _atomic_write_text(json_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(markdown_path, render_markdown(report))
     print(f"release_gate={report['release_gate']}")
     print(f"json={json_path}")
     print(f"markdown={markdown_path}")

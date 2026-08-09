@@ -371,6 +371,12 @@ def test_csv_rows_must_have_exact_contract_width(tmp_path, target_name, body):
         "https://export.example/result?ToKeN=SUPER_SECRET_TOKEN",
         "https://export.example/result?API_KEY=SUPER_SECRET_KEY",
         "https://export.example/result?authorization=SUPER_SECRET_AUTH",
+        "https://export.example/result?x-api-key=SUPER_SECRET_X_API_KEY",
+        "https://export.example/result?client_secret=SUPER_SECRET_CLIENT",
+        "https://export.example/result?X-Amz-Credential=SUPER_SECRET_CREDENTIAL",
+        "https://export.example/result?X-Amz-Signature=SUPER_SECRET_SIGNATURE",
+        "https://export.example/result#token=SUPER_SECRET_FRAGMENT",
+        "https://export.example/result#section?access_token=SUPER_SECRET_FRAGMENT_TOKEN",
     ],
 )
 def test_sensitive_evidence_urls_are_blocked_and_redacted(tmp_path, unsafe_url):
@@ -412,9 +418,34 @@ def test_markdown_escapes_and_limits_untrusted_labels(tmp_path):
     assert "\n# injected-detector" not in markdown
     assert "s" * 200 not in markdown
     assert "d" * 200 not in markdown
-    assert "paper\\|" in markdown
-    assert "detector\\|" in markdown
+    assert "paper_" in markdown
+    assert "detector_" in markdown
     assert "| --- | ---: | ---: | ---: | ---: | ---: |" in markdown
+
+
+def test_markdown_labels_cannot_inject_remote_images_or_links(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    unsafe_sample_id = "paper-![tracking](https://tracker.example/pixel)"
+    unsafe_detector = "detector-[remote](https://tracker.example/click)"
+    manifest_rows = list(csv.DictReader(manifest.open(encoding="utf-8")))
+    manifest_rows[0]["sample_id"] = unsafe_sample_id
+    _write_csv(manifest, MANIFEST_HEADERS, manifest_rows)
+    detector_rows = list(csv.DictReader(detector_results.open(encoding="utf-8")))
+    for row in detector_rows:
+        if row["sample_id"] == "paper-01":
+            row["sample_id"] = unsafe_sample_id
+        if row["detector"] == "detector-a":
+            row["detector"] = unsafe_detector
+    _write_csv(detector_results, DETECTOR_HEADERS, detector_rows)
+    review_rows = list(csv.DictReader(blind_reviews.open(encoding="utf-8")))
+    review_rows[0]["sample_id"] = unsafe_sample_id
+    _write_csv(blind_reviews, REVIEW_HEADERS, review_rows)
+
+    markdown = render_markdown(evaluate_evidence(manifest, detector_results, blind_reviews))
+
+    assert "![tracking]" not in markdown
+    assert "[remote](" not in markdown
+    assert "https://tracker.example" not in markdown
 
 
 def test_per_paper_aggregation_uses_unrounded_detector_changes(tmp_path):
@@ -480,3 +511,40 @@ def test_cli_rejects_json_and_markdown_paths_that_resolve_to_same_file(tmp_path)
     assert completed.returncode != 0
     assert "different files" in completed.stderr
     assert not output_path.exists()
+
+
+@pytest.mark.parametrize("input_name", ["manifest", "detectors", "blind_review"])
+def test_cli_rejects_output_path_that_resolves_to_an_input_file(tmp_path, input_name):
+    manifest = tmp_path / "manifest.csv"
+    detector_results = tmp_path / "detectors.csv"
+    blind_reviews = tmp_path / "reviews.csv"
+    _write_csv(manifest, MANIFEST_HEADERS, [])
+    _write_csv(detector_results, DETECTOR_HEADERS, [])
+    _write_csv(blind_reviews, REVIEW_HEADERS, [])
+    inputs = {
+        "manifest": manifest,
+        "detectors": detector_results,
+        "blind_review": blind_reviews,
+    }
+    protected_path = inputs[input_name]
+    original_contents = protected_path.read_text(encoding="utf-8")
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "tools/evaluate_corpus.py",
+            "--manifest", str(manifest),
+            "--detectors", str(detector_results),
+            "--blind-review", str(blind_reviews),
+            "--json-output", str(tmp_path / "alias" / ".." / protected_path.name),
+            "--markdown-output", str(tmp_path / "report.md"),
+        ],
+        cwd=Path(__file__).parents[1],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode != 0
+    assert "must not overwrite an input CSV" in completed.stderr
+    assert protected_path.read_text(encoding="utf-8") == original_contents
