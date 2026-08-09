@@ -15,10 +15,19 @@ const diagnostics: DocumentDiagnostics = {
   editable_count: 8,
   section_counts: {
     abstract: 1,
-    conclusion: 2,
-    introduction: 3,
-    model: 4,
-    unknown: 5,
+    introduction: 2,
+    literature_review: 3,
+    hypothesis: 4,
+    data: 5,
+    model: 6,
+    methods: 7,
+    results: 8,
+    mechanism: 9,
+    heterogeneity: 10,
+    robustness: 11,
+    discussion: 12,
+    conclusion: 13,
+    unknown: 14,
   },
   risk_counts: {
     explicit_connector: 1,
@@ -26,6 +35,8 @@ const diagnostics: DocumentDiagnostics = {
     low_risk_scientific_fact: 3,
     ordered_triplet: 4,
     vague_attribution: 5,
+    absolute_claim: 6,
+    theory_opening: 7,
   },
   recommended_strength: "standard",
   recommended_preset: "scientific_paper",
@@ -35,6 +46,7 @@ const diagnostics: DocumentDiagnostics = {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 describe("DiagnosticsPanel metric labels", () => {
@@ -47,21 +59,37 @@ describe("DiagnosticsPanel metric labels", () => {
     expect(riskMetrics).not.toBeNull();
 
     expect(within(sectionMetrics!).getByText("摘要 · 1")).toBeVisible();
-    expect(within(sectionMetrics!).getByText("结论 · 2")).toBeVisible();
-    expect(within(sectionMetrics!).getByText("引言 · 3")).toBeVisible();
-    expect(within(sectionMetrics!).getByText("模型与方法 · 4")).toBeVisible();
-    expect(within(sectionMetrics!).getByText("未识别章节 · 5")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("引言 · 2")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("文献综述 · 3")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("研究假设 · 4")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("数据与样本 · 5")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("模型设定 · 6")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("研究方法 · 7")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("研究结果 · 8")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("机制分析 · 9")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("异质性分析 · 10")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("稳健性检验 · 11")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("讨论 · 12")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("结论 · 13")).toBeVisible();
+    expect(within(sectionMetrics!).getByText("未识别 · 14")).toBeVisible();
 
     expect(within(riskMetrics!).getByText("显式连接词 · 1")).toBeVisible();
     expect(within(riskMetrics!).getByText("套语化四字词 · 2")).toBeVisible();
     expect(within(riskMetrics!).getByText("低风险科学事实 · 3")).toBeVisible();
     expect(within(riskMetrics!).getByText("连续列举 · 4")).toBeVisible();
     expect(within(riskMetrics!).getByText("模糊归因 · 5")).toBeVisible();
+    expect(within(riskMetrics!).getByText("绝对化论断 · 6")).toBeVisible();
+    expect(within(riskMetrics!).getByText("理论化开场 · 7")).toBeVisible();
 
-    expect(screen.queryByText(/explicit_connector|four_char_cliche|abstract|conclusion/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        /explicit_connector|four_char_cliche|absolute_claim|theory_opening|abstract|literature_review|heterogeneity/,
+      ),
+    ).not.toBeInTheDocument();
   });
 
-  it("keeps unknown future keys visible through a readable fallback", () => {
+  it("uses a non-leaking fallback and warns developers for unknown future keys", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     render(
       <DiagnosticsPanel
         diagnostics={{
@@ -73,7 +101,10 @@ describe("DiagnosticsPanel metric labels", () => {
       />,
     );
 
-    expect(screen.getByText("其他（future section kind） · 2")).toBeVisible();
-    expect(screen.getByText("其他（future risk tag） · 3")).toBeVisible();
+    expect(screen.getByText("未识别 · 2")).toBeVisible();
+    expect(screen.getByText("未识别 · 3")).toBeVisible();
+    expect(screen.queryByText(/future_section_kind|future-risk-tag/)).not.toBeInTheDocument();
+    expect(warn).toHaveBeenCalledWith("未识别的章节枚举：future_section_kind");
+    expect(warn).toHaveBeenCalledWith("未识别的风险枚举：future-risk-tag");
   });
 });

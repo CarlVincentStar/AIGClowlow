@@ -46,3 +46,42 @@ export const SEGMENT_TYPE_LABEL: Record<string, string> = {
   table_cell: "表格",
   caption: "图表说明",
 };
+
+export const SECTION_KIND_LABEL: Record<string, string> = {
+  abstract: "摘要",
+  introduction: "引言",
+  literature_review: "文献综述",
+  hypothesis: "研究假设",
+  data: "数据与样本",
+  model: "模型设定",
+  methods: "研究方法",
+  results: "研究结果",
+  mechanism: "机制分析",
+  heterogeneity: "异质性分析",
+  robustness: "稳健性检验",
+  discussion: "讨论",
+  conclusion: "结论",
+  unknown: "未识别",
+};
+
+export const RISK_TAG_LABEL: Record<string, string> = {
+  explicit_connector: "显式连接词",
+  four_char_cliche: "套语化四字词",
+  low_risk_scientific_fact: "低风险科学事实",
+  ordered_triplet: "连续列举",
+  vague_attribution: "模糊归因",
+  absolute_claim: "绝对化论断",
+  theory_opening: "理论化开场",
+};
+
+export function enumLabel(
+  value: string,
+  labels: Record<string, string>,
+  category: "章节" | "风险",
+): string {
+  const label = labels[value];
+  if (label) return label;
+
+  if (import.meta.env.DEV) console.warn(`未识别的${category}枚举：${value}`);
+  return "未识别";
+}

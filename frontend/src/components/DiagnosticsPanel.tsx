@@ -1,27 +1,16 @@
 import type { DocumentDiagnostics, Strength } from "../types";
-import { STRENGTH_LABEL } from "../api/labels";
+import {
+  enumLabel,
+  RISK_TAG_LABEL,
+  SECTION_KIND_LABEL,
+  STRENGTH_LABEL,
+} from "../api/labels";
 import { Badge, Button, Panel, SectionHeader } from "./ui";
 
 interface Props {
   diagnostics: DocumentDiagnostics;
   onUseRecommended: (strength: Strength) => void;
 }
-
-const SECTION_LABELS: Record<string, string> = {
-  abstract: "摘要",
-  conclusion: "结论",
-  introduction: "引言",
-  model: "模型与方法",
-  unknown: "未识别章节",
-};
-
-const RISK_LABELS: Record<string, string> = {
-  explicit_connector: "显式连接词",
-  four_char_cliche: "套语化四字词",
-  low_risk_scientific_fact: "低风险科学事实",
-  ordered_triplet: "连续列举",
-  vague_attribution: "模糊归因",
-};
 
 export function DiagnosticsPanel({ diagnostics, onUseRecommended }: Props) {
   return (
@@ -59,8 +48,18 @@ export function DiagnosticsPanel({ diagnostics, onUseRecommended }: Props) {
       )}
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Metric title="章节识别" values={diagnostics.section_counts} labels={SECTION_LABELS} />
-        <Metric title="风险标签" values={diagnostics.risk_counts} labels={RISK_LABELS} />
+        <Metric
+          title="章节识别"
+          values={diagnostics.section_counts}
+          labels={SECTION_KIND_LABEL}
+          category="章节"
+        />
+        <Metric
+          title="风险标签"
+          values={diagnostics.risk_counts}
+          labels={RISK_TAG_LABEL}
+          category="风险"
+        />
       </div>
     </Panel>
   );
@@ -89,12 +88,14 @@ function Metric({
   title,
   values,
   labels,
+  category,
 }: {
   title: string;
   values: Record<string, number>;
   labels: Record<string, string>;
+  category: "章节" | "风险";
 }) {
-  const rows = Object.entries(values).slice(0, 6);
+  const rows = Object.entries(values);
   return (
     <div className="rounded-lg bg-slate-50 p-3">
       <div className="mb-2 text-xs font-medium text-slate-500">{title}</div>
@@ -104,19 +105,11 @@ function Metric({
         <div className="flex flex-wrap gap-1.5">
           {rows.map(([key, value]) => (
             <Badge key={key} tone="neutral">
-              {formatMetricLabel(key, labels)} · {value}
+              {enumLabel(key, labels, category)} · {value}
             </Badge>
           ))}
         </div>
       )}
     </div>
   );
-}
-
-function formatMetricLabel(key: string, labels: Record<string, string>): string {
-  const knownLabel = labels[key];
-  if (knownLabel) return knownLabel;
-
-  const readableKey = key.trim().replace(/[_-]+/g, " ").replace(/\s+/g, " ").slice(0, 64);
-  return `其他（${readableKey || "未命名"}）`;
 }
