@@ -1,0 +1,152 @@
+[
+  {
+    "case": "english_docx",
+    "filename": "english-paper.docx",
+    "upload_status": 200,
+    "segments": 2,
+    "diagnostics_status": 200,
+    "rewrite_status": 200,
+    "terminal_status": "completed_with_errors",
+    "segment_statuses": {
+      "done": 0,
+      "skipped": 1,
+      "failed": 1
+    },
+    "accept_all_status": 200,
+    "accepted_count": 0,
+    "exports": {
+      "docx": {
+        "status": 200,
+        "bytes": 36678,
+        "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      },
+      "txt": {
+        "status": 200,
+        "bytes": 151,
+        "content_type": "text/plain; charset=utf-8"
+      },
+      "zip": {
+        "status": 200,
+        "bytes": 36338,
+        "testzip": null,
+        "member_count": 4
+      }
+    },
+    "delete_status": 200,
+    "deleted": true
+  },
+  {
+    "case": "txt",
+    "filename": "sample.txt",
+    "upload_status": 200,
+    "segments": 2,
+    "diagnostics_status": 200,
+    "rewrite_status": 200,
+    "terminal_status": "completed",
+    "segment_statuses": {
+      "done": 2,
+      "skipped": 0,
+      "failed": 0
+    },
+    "accept_all_status": 200,
+    "accepted_count": 2,
+    "exports": {
+      "docx": {
+        "status": 200,
+        "bytes": 36742,
+        "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      },
+      "txt": {
+        "status": 200,
+        "bytes": 170,
+        "content_type": "text/plain; charset=utf-8"
+      },
+      "zip": {
+        "status": 200,
+        "bytes": 36264,
+        "testzip": null,
+        "member_count": 4
+      }
+    },
+    "delete_status": 200,
+    "deleted": true
+  },
+  {
+    "case": "pdf",
+    "filename": "english-paper.pdf",
+    "upload_status": 200,
+    "segments": 1,
+    "diagnostics_status": 200,
+    "rewrite_status": 200,
+    "terminal_status": "completed_with_errors",
+    "segment_statuses": {
+      "done": 0,
+      "skipped": 0,
+      "failed": 1
+    },
+    "accept_all_status": 200,
+    "accepted_count": 0,
+    "exports": {
+      "docx": {
+        "status": 200,
+        "bytes": 36622,
+        "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      },
+      "txt": {
+        "status": 200,
+        "bytes": 60,
+        "content_type": "text/plain; charset=utf-8"
+      },
+      "zip": {
+        "status": 200,
+        "bytes": 36176,
+        "testzip": null,
+        "member_count": 4
+      }
+    },
+    "delete_status": 200,
+    "deleted": true
+  },
+  {
+    "case": "chinese_filename_docx",
+    "filename": "中文文件名论文.docx",
+    "upload_status": 200,
+    "segments": 2,
+    "diagnostics_status": 200,
+    "rewrite_status": 200,
+    "terminal_status": "completed",
+    "segment_statuses": {
+      "done": 2,
+      "skipped": 0,
+      "failed": 0
+    },
+    "accept_all_status": 200,
+    "accepted_count": 2,
+    "exports": {
+      "docx": {
+        "status": 200,
+        "bytes": 36786,
+        "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      },
+      "txt": {
+        "status": 200,
+        "bytes": 219,
+        "content_type": "text/plain; charset=utf-8"
+      },
+      "zip": {
+        "status": 200,
+        "bytes": 36449,
+        "testzip": null,
+        "member_count": 4
+      }
+    },
+    "delete_status": 200,
+    "deleted": true
+  },
+  {
+    "case": "corrupted_docx",
+    "filename": "corrupted.docx",
+    "upload_status": 400,
+    "detail": "无法读取 DOCX 文件，请确认文件未损坏。"
+  }
+]
