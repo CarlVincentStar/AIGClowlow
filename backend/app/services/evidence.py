@@ -7,13 +7,14 @@ user has lawfully exported; Mock output and local heuristics are not evidence.
 from __future__ import annotations
 
 import csv
+import html
 import math
 import re
 from datetime import datetime
 from pathlib import Path
 from statistics import mean, median, stdev
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 
 MANIFEST_FIELDS = ("sample_id", "origin_type", "field", "language", "source_sha256")
@@ -23,7 +24,29 @@ BLIND_REVIEW_FIELDS = ("sample_id", "reviewer_id", "before_score", "after_score"
 MIN_SAMPLES = 10
 MIN_DETECTORS = 3
 MIN_BLIND_REVIEWS = 5
+AUTHORIZED_ORIGIN_TYPES = frozenset(
+    {"authorized_test_fixture", "user_authorized", "licensed_corpus", "public_domain"}
+)
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SENSITIVE_QUERY_PARAMETERS = frozenset(
+    {
+        "token",
+        "api_key",
+        "apikey",
+        "key",
+        "access_token",
+        "auth",
+        "authorization",
+        "password",
+        "secret",
+        "credential",
+        "credentials",
+        "session",
+        "sessionid",
+        "cookie",
+    }
+)
+_MAX_MARKDOWN_TEXT_LENGTH = 120
 
 
 def _read_csv(path: str | Path, required_fields: tuple[str, ...]) -> list[dict[str, str]]:
@@ -35,7 +58,14 @@ def _read_csv(path: str | Path, required_fields: tuple[str, ...]) -> list[dict[s
             raise ValueError(
                 f"{source.name} columns must exactly match contract in order: {', '.join(required_fields)}"
             )
-        return [dict(row) for row in reader]
+        rows: list[dict[str, str]] = []
+        for row in reader:
+            if tuple(row) != required_fields or any(row[field] is None for field in required_fields):
+                raise ValueError(
+                    f"{source.name} row {reader.line_num} must contain exactly {len(required_fields)} columns"
+                )
+            rows.append(dict(row))
+        return rows
 
 
 def _finite_number(value: str | None, *, rate: bool = False) -> float | None:
@@ -64,7 +94,21 @@ def _valid_measured_at(value: str | None) -> bool:
 
 def _valid_evidence_url(value: str | None) -> bool:
     parsed = urlparse((value or "").strip())
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    query_keys = {key.casefold() for key, _ in parse_qsl(parsed.query, keep_blank_values=True)}
+    return not bool(query_keys & _SENSITIVE_QUERY_PARAMETERS)
+
+
+def _markdown_text(value: Any) -> str:
+    """Make untrusted CSV labels safe for one Markdown line/cell."""
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value))
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > _MAX_MARKDOWN_TEXT_LENGTH:
+        text = text[: _MAX_MARKDOWN_TEXT_LENGTH - 1] + "…"
+    return html.escape(text, quote=False).replace("|", r"\|")
 
 
 def _round(value: float | None) -> float | None:
@@ -102,6 +146,7 @@ def _detector_report(
         rows_by_sample[sample_id] = row
 
     papers: list[dict[str, Any]] = []
+    raw_change_by_sample: dict[str, float | None] = {}
     changes: list[float] = []
     missing_value_count = 0
     for sample_id in sample_ids:
@@ -124,6 +169,7 @@ def _detector_report(
             invalid_evidence_url.append(sample_id)
         complete_pair = bool(row) and before is not None and after is not None and timestamp_ok and evidence_ok
         change = before - after if complete_pair else None
+        raw_change_by_sample[sample_id] = change
         if change is not None:
             changes.append(change)
         papers.append(
@@ -133,7 +179,7 @@ def _detector_report(
                 "after_rate": _round(after),
                 "percentage_point_change": _round(change),
                 "measured_at": (row or {}).get("measured_at") or None,
-                "evidence_url": (row or {}).get("evidence_url") or None,
+                "evidence_url": (row or {}).get("evidence_url") if evidence_ok else None,
                 "complete_pair": complete_pair,
             }
         )
@@ -152,15 +198,19 @@ def _detector_report(
         "confidence_interval_95": _confidence_interval(changes),
         "confidence_interval_method": "normal approximation (mean ± 1.96 × sample SD / √n; n >= 2)",
         "papers": papers,
+        "_paper_change_index": raw_change_by_sample,
     }
 
 
-def _valid_manifest_rows(rows: list[dict[str, str]]) -> tuple[list[str], list[str], list[str]]:
+def _valid_manifest_rows(
+    rows: list[dict[str, str]],
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
     valid_ids: list[str] = []
     missing_values: list[str] = []
     invalid_hashes: list[str] = []
     seen: set[str] = set()
     duplicates: list[str] = []
+    unauthorized_origins: list[str] = []
     for index, row in enumerate(rows, 1):
         sample_id = (row.get("sample_id") or "").strip()
         label = sample_id or f"row {index}"
@@ -168,6 +218,9 @@ def _valid_manifest_rows(rows: list[dict[str, str]]) -> tuple[list[str], list[st
             missing_values.append(label)
         if not _SHA256_RE.fullmatch((row.get("source_sha256") or "").strip()):
             invalid_hashes.append(label)
+        origin_type = (row.get("origin_type") or "").strip()
+        if origin_type and origin_type not in AUTHORIZED_ORIGIN_TYPES:
+            unauthorized_origins.append(f"{label}={origin_type}")
         if sample_id in seen and sample_id:
             duplicates.append(sample_id)
         seen.add(sample_id)
@@ -176,9 +229,10 @@ def _valid_manifest_rows(rows: list[dict[str, str]]) -> tuple[list[str], list[st
             and label not in missing_values
             and label not in invalid_hashes
             and sample_id not in duplicates
+            and origin_type in AUTHORIZED_ORIGIN_TYPES
         ):
             valid_ids.append(sample_id)
-    return valid_ids, missing_values, invalid_hashes + [f"duplicate:{value}" for value in duplicates]
+    return valid_ids, missing_values, invalid_hashes, duplicates, unauthorized_origins
 
 
 def _blind_review_summary(
@@ -236,9 +290,8 @@ def _paper_summaries(sample_ids: list[str], detectors: dict[str, dict[str, Any]]
         missing_detectors: list[str] = []
         detector_values: dict[str, float | None] = {}
         for detector, report in detectors.items():
-            paper = next(row for row in report["papers"] if row["sample_id"] == sample_id)
-            change = paper["percentage_point_change"]
-            detector_values[detector] = change
+            change = report["_paper_change_index"].get(sample_id)
+            detector_values[detector] = _round(change)
             if change is None:
                 missing_detectors.append(detector)
             else:
@@ -265,7 +318,13 @@ def evaluate_evidence(
     manifest_rows = _read_csv(sample_manifest, MANIFEST_FIELDS)
     detector_rows = _read_csv(external_detector_results, DETECTOR_FIELDS)
     review_rows = _read_csv(blind_review, BLIND_REVIEW_FIELDS)
-    sample_ids, manifest_missing, manifest_issues = _valid_manifest_rows(manifest_rows)
+    (
+        sample_ids,
+        manifest_missing,
+        invalid_hashes,
+        duplicate_manifest,
+        unauthorized_origins,
+    ) = _valid_manifest_rows(manifest_rows)
     valid_sample_ids = set(sample_ids)
 
     rows_by_detector: dict[str, list[dict[str, str]]] = {}
@@ -281,6 +340,8 @@ def evaluate_evidence(
         for name, rows in sorted(rows_by_detector.items())
     }
     papers = _paper_summaries(sample_ids, detectors)
+    for report in detectors.values():
+        report.pop("_paper_change_index", None)
     complete_detectors = [
         name
         for name, report in detectors.items()
@@ -296,12 +357,12 @@ def evaluate_evidence(
         missing_reasons.append(f"only {len(sample_ids)}/{MIN_SAMPLES} valid manifest samples")
     if manifest_missing:
         missing_reasons.append("manifest rows have missing required values: " + ", ".join(sorted(set(manifest_missing))))
-    invalid_hashes = [issue for issue in manifest_issues if not issue.startswith("duplicate:")]
     if invalid_hashes:
         missing_reasons.append("manifest rows have invalid source_sha256: " + ", ".join(sorted(set(invalid_hashes))))
-    duplicate_manifest = [issue.removeprefix("duplicate:") for issue in manifest_issues if issue.startswith("duplicate:")]
     if duplicate_manifest:
         missing_reasons.append("duplicate manifest sample_id values: " + ", ".join(sorted(set(duplicate_manifest))))
+    if unauthorized_origins:
+        missing_reasons.append("manifest rows have unauthorized origin_type: " + ", ".join(sorted(set(unauthorized_origins))))
     if len(complete_detectors) < MIN_DETECTORS:
         missing_reasons.append(f"only {len(complete_detectors)}/{MIN_DETECTORS} complete external detectors")
     for name, report in detectors.items():
@@ -353,20 +414,20 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Valid unique blind reviews: {report['blind_review_count']}/{report['thresholds']['minimum_blind_reviews']}", "",
         "## Missing or invalid evidence", "",
     ]
-    lines.extend(f"- {reason}" for reason in report["missing_reasons"]) if report["missing_reasons"] else lines.append("- No threshold gap found. This is not an efficacy conclusion.")
+    lines.extend(f"- {_markdown_text(reason)}" for reason in report["missing_reasons"]) if report["missing_reasons"] else lines.append("- No threshold gap found. This is not an efficacy conclusion.")
     lines.extend(["", "## Detector summaries", ""])
     if not report["detectors"]:
         lines.append("No external detector exports supplied.")
     for detector in report["detectors"].values():
         low, high = detector["confidence_interval_95"]
         lines.extend([
-            f"### {detector['detector']}", "", "| Paired samples | Missing rate values | Mean pp change | Median pp change | Approx. 95% CI |",
+            f"### {_markdown_text(detector['detector'])}", "", "| Paired samples | Missing rate values | Mean pp change | Median pp change | Approx. 95% CI |",
             "| ---: | ---: | ---: | ---: | ---: |",
             f"| {detector['sample_size']} | {detector['missing_value_count']} | {detector['mean_percentage_point_change']} | {detector['median_percentage_point_change']} | {low} to {high} |", "",
         ])
-    lines.extend(["## Per-paper summaries", "", "| Sample | n | Missing values | Mean pp change | Median pp change | Approx. 95% CI |", "| --- | ---: | ---: | ---: | ---: |"])
+    lines.extend(["## Per-paper summaries", "", "| Sample | n | Missing values | Mean pp change | Median pp change | Approx. 95% CI |", "| --- | ---: | ---: | ---: | ---: | ---: |"])
     for paper in report["papers"].values():
         low, high = paper["confidence_interval_95"]
-        lines.append(f"| {paper['sample_id']} | {paper['sample_size']} | {paper['missing_value_count']} | {paper['mean_percentage_point_change']} | {paper['median_percentage_point_change']} | {low} to {high} |")
+        lines.append(f"| {_markdown_text(paper['sample_id'])} | {paper['sample_size']} | {paper['missing_value_count']} | {paper['mean_percentage_point_change']} | {paper['median_percentage_point_change']} | {low} to {high} |")
     lines.extend(["", "Percentage-point change is `before_rate - after_rate`; positive values are descriptive only and do not establish a general effect.", "", "## Scope", "", report["disclaimer"], ""])
     return "\n".join(lines)

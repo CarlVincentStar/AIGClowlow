@@ -43,6 +43,8 @@ def main() -> int:
         markdown_path = Path(args.markdown_output)
     else:
         parser.error("provide --out or both --json-output and --markdown-output")
+    if json_path.resolve() == markdown_path.resolve():
+        parser.error("JSON and Markdown outputs must be different files")
     json_path.parent.mkdir(parents=True, exist_ok=True)
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

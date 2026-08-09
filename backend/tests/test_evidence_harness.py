@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app.services.evidence import evaluate_evidence, render_markdown
+from app.services.evidence import _paper_summaries, evaluate_evidence, render_markdown
 
 
 MANIFEST_HEADERS = ["sample_id", "origin_type", "field", "language", "source_sha256"]
@@ -39,7 +39,7 @@ def _full_corpus(tmp_path: Path) -> tuple[Path, Path, Path]:
         [
             {
                 "sample_id": sample_id,
-                "origin_type": "author-authorized",
+                "origin_type": "user_authorized",
                 "field": "physics",
                 "language": "zh",
                 "source_sha256": f"{index:064x}",
@@ -114,7 +114,7 @@ def test_evidence_harness_accepts_more_than_ten_fully_covered_samples(tmp_path):
     manifest_rows.append(
         {
             "sample_id": "paper-11",
-            "origin_type": "author-authorized",
+            "origin_type": "user_authorized",
             "field": "physics",
             "language": "zh",
             "source_sha256": f"{11:064x}",
@@ -150,7 +150,7 @@ def test_detector_gap_uses_actual_manifest_sample_count_as_denominator(tmp_path)
     manifest_rows.append(
         {
             "sample_id": "paper-11",
-            "origin_type": "author-authorized",
+            "origin_type": "user_authorized",
             "field": "physics",
             "language": "zh",
             "source_sha256": f"{11:064x}",
@@ -169,7 +169,7 @@ def test_evidence_harness_blocks_when_exports_and_reviews_are_below_threshold(tm
     detector_results = tmp_path / "detectors.csv"
     blind_reviews = tmp_path / "reviews.csv"
     _write_csv(manifest, MANIFEST_HEADERS, [
-        {"sample_id": "paper-01", "origin_type": "author-authorized", "field": "physics", "language": "zh", "source_sha256": "a" * 64}
+        {"sample_id": "paper-01", "origin_type": "user_authorized", "field": "physics", "language": "zh", "source_sha256": "a" * 64}
     ])
     _write_csv(detector_results, DETECTOR_HEADERS, [])
     _write_csv(blind_reviews, REVIEW_HEADERS, [])
@@ -320,3 +320,163 @@ def test_csv_headers_must_exactly_match_contract_in_order(tmp_path, headers, row
 
     with pytest.raises(ValueError, match="columns must exactly match"):
         evaluate_evidence(manifest, detector_results, blind_reviews)
+
+
+def test_gate_blocks_manifest_origin_without_authorized_semantics(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    rows = list(csv.DictReader(manifest.open(encoding="utf-8")))
+    rows[0]["origin_type"] = "UNAUTHORIZED"
+    _write_csv(manifest, MANIFEST_HEADERS, rows)
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    assert result["release_gate"] == "blocked"
+    assert result["sample_count"] == 9
+    assert any("unauthorized origin_type" in reason for reason in result["missing_reasons"])
+
+
+@pytest.mark.parametrize(
+    ("target_name", "body"),
+    [
+        (
+            "manifest",
+            "sample_id,origin_type,field,language,source_sha256\n"
+            "paper-x,user_authorized,physics,zh," + "a" * 64 + ",HIDDEN_EXTRA\n",
+        ),
+        (
+            "detectors",
+            "sample_id,detector,measured_at,before_rate,after_rate,evidence_url\n"
+            "paper-01,detector-a,2026-08-09T12:00:00Z,60,45\n",
+        ),
+        (
+            "reviews",
+            "sample_id,reviewer_id,before_score,after_score,notes\n"
+            "paper-01,reviewer-x,3,4,ok,HIDDEN_EXTRA\n",
+        ),
+    ],
+)
+def test_csv_rows_must_have_exact_contract_width(tmp_path, target_name, body):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    targets = {"manifest": manifest, "detectors": detector_results, "reviews": blind_reviews}
+    targets[target_name].write_text(body, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="row 2 must contain exactly"):
+        evaluate_evidence(manifest, detector_results, blind_reviews)
+
+
+@pytest.mark.parametrize(
+    "unsafe_url",
+    [
+        "https://user:SUPER_SECRET_PASSWORD@export.example/result",
+        "https://export.example/result?ToKeN=SUPER_SECRET_TOKEN",
+        "https://export.example/result?API_KEY=SUPER_SECRET_KEY",
+        "https://export.example/result?authorization=SUPER_SECRET_AUTH",
+    ],
+)
+def test_sensitive_evidence_urls_are_blocked_and_redacted(tmp_path, unsafe_url):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    rows = list(csv.DictReader(detector_results.open(encoding="utf-8")))
+    rows[0]["evidence_url"] = unsafe_url
+    _write_csv(detector_results, DETECTOR_HEADERS, rows)
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    serialized = json.dumps(result)
+    assert result["release_gate"] == "blocked"
+    assert any("invalid evidence_url" in reason for reason in result["missing_reasons"])
+    assert "SUPER_SECRET" not in serialized
+    assert unsafe_url not in serialized
+
+
+def test_markdown_escapes_and_limits_untrusted_labels(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    unsafe_sample_id = "paper|" + "s" * 200 + "\n# injected-sample"
+    unsafe_detector = "detector|" + "d" * 200 + "\n# injected-detector"
+    manifest_rows = list(csv.DictReader(manifest.open(encoding="utf-8")))
+    manifest_rows[0]["sample_id"] = unsafe_sample_id
+    _write_csv(manifest, MANIFEST_HEADERS, manifest_rows)
+    detector_rows = list(csv.DictReader(detector_results.open(encoding="utf-8")))
+    for row in detector_rows:
+        if row["sample_id"] == "paper-01":
+            row["sample_id"] = unsafe_sample_id
+        if row["detector"] == "detector-a":
+            row["detector"] = unsafe_detector
+    _write_csv(detector_results, DETECTOR_HEADERS, detector_rows)
+    review_rows = list(csv.DictReader(blind_reviews.open(encoding="utf-8")))
+    review_rows[0]["sample_id"] = unsafe_sample_id
+    _write_csv(blind_reviews, REVIEW_HEADERS, review_rows)
+
+    markdown = render_markdown(evaluate_evidence(manifest, detector_results, blind_reviews))
+
+    assert "\n# injected-sample" not in markdown
+    assert "\n# injected-detector" not in markdown
+    assert "s" * 200 not in markdown
+    assert "d" * 200 not in markdown
+    assert "paper\\|" in markdown
+    assert "detector\\|" in markdown
+    assert "| --- | ---: | ---: | ---: | ---: | ---: |" in markdown
+
+
+def test_per_paper_aggregation_uses_unrounded_detector_changes(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    changes = {"detector-a": 0.0049, "detector-b": 0.0049, "detector-c": 0.0149}
+    rows = list(csv.DictReader(detector_results.open(encoding="utf-8")))
+    for row in rows:
+        if row["sample_id"] == "paper-01":
+            row["before_rate"] = "50"
+            row["after_rate"] = str(50 - changes[row["detector"]])
+    _write_csv(detector_results, DETECTOR_HEADERS, rows)
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    assert result["release_gate"] == "ready_for_review"
+    assert result["papers"]["paper-01"]["mean_percentage_point_change"] == 0.01
+
+
+def test_per_paper_aggregation_uses_prebuilt_index():
+    class NoLinearScan(list):
+        def __iter__(self):
+            raise AssertionError("per-paper aggregation performed a linear scan")
+
+    detectors = {
+        "detector-a": {
+            "papers": NoLinearScan([{"sample_id": "paper-01", "percentage_point_change": 1.0}]),
+            "_paper_change_index": {"paper-01": 1.0},
+        }
+    }
+
+    result = _paper_summaries(["paper-01"], detectors)
+
+    assert result["paper-01"]["mean_percentage_point_change"] == 1.0
+
+
+def test_cli_rejects_json_and_markdown_paths_that_resolve_to_same_file(tmp_path):
+    manifest = tmp_path / "manifest.csv"
+    detector_results = tmp_path / "detectors.csv"
+    blind_reviews = tmp_path / "reviews.csv"
+    _write_csv(manifest, MANIFEST_HEADERS, [])
+    _write_csv(detector_results, DETECTOR_HEADERS, [])
+    _write_csv(blind_reviews, REVIEW_HEADERS, [])
+    alias_directory = tmp_path / "alias"
+    alias_directory.mkdir()
+    output_path = tmp_path / "report"
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "tools/evaluate_corpus.py",
+            "--manifest", str(manifest),
+            "--detectors", str(detector_results),
+            "--blind-review", str(blind_reviews),
+            "--json-output", str(output_path),
+            "--markdown-output", str(alias_directory / ".." / "report"),
+        ],
+        cwd=Path(__file__).parents[1],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode != 0
+    assert "different files" in completed.stderr
+    assert not output_path.exists()

@@ -9,11 +9,11 @@
 三个 `.example.csv` 都是刻意留空的可填写模板，不能被视作检测器或盲审事实。复制它们到受控的本地位置后，只填写有授权的样本和你已合法导出的结果：
 
 ```bash
-cd /Users/qianfufu/Desktop/skills_distill/backend
-.venv/bin/python tools/evaluate_corpus.py \
-  --manifest ../outputs/evaluation/sample_manifest.example.csv \
-  --detectors ../outputs/evaluation/external_detector_results.example.csv \
-  --blind-review ../outputs/evaluation/blind_review.example.csv \
+# 从仓库根目录运行
+backend/.venv/bin/python backend/tools/evaluate_corpus.py \
+  --manifest outputs/evaluation/sample_manifest.example.csv \
+  --detectors outputs/evaluation/external_detector_results.example.csv \
+  --blind-review outputs/evaluation/blind_review.example.csv \
   --out /tmp/evidence-report
 ```
 
@@ -27,4 +27,6 @@ cd /Users/qianfufu/Desktop/skills_distill/backend
 | `external_detector_results` | `sample_id,detector,measured_at,before_rate,after_rate,evidence_url` |
 | `blind_review` | `sample_id,reviewer_id,before_score,after_score,notes` |
 
-CSV header 的列集合和顺序必须与上表完全一致，不能添加额外列。`before_rate` 和 `after_rate` 必须是 0–100 的有限数值；报告同时逐 detector 和顶层逐论文（跨 detector）计算 `before_rate - after_rate` 的百分点变化、平均数、中位数、缺失值、配对样本量和近似 95% 置信范围。少于两个配对时置信范围不可估计。该描述性汇总不推断普遍效果；请保留每条 `evidence_url` 指向的合法导出证据，并不要向仓库提交论文正文、Cookie、API key 或检测器账号信息。
+`origin_type` 只接受以下可验证授权语义：`authorized_test_fixture`、`user_authorized`、`licensed_corpus`、`public_domain`；`UNAUTHORIZED` 或任意其他值都会阻断发布门。CSV header 的列集合和顺序必须与上表完全一致，每一行也必须具有精确列宽，不能用额外单元格隐藏数据。
+
+`before_rate` 和 `after_rate` 必须是 0–100 的有限数值。`evidence_url` 只接受不含 userinfo 的 `http/https` URL，并拒绝 `token`、`api_key`、`apikey`、`key`、`access_token`、`auth`、`authorization`、`password`、`secret` 等敏感 query 参数；被拒绝的 URL 不会进入报告。报告同时逐 detector 和顶层逐论文（跨 detector）使用原始浮点值计算 `before_rate - after_rate` 的百分点变化、平均数、中位数、缺失值、配对样本量和近似 95% 置信范围，仅在最终展示时舍入。少于两个配对时置信范围不可估计。该描述性汇总不推断普遍效果；请保留每条 `evidence_url` 指向的合法导出证据，并不要向仓库提交论文正文、Cookie、API key 或检测器账号信息。
