@@ -31,4 +31,4 @@ backend/.venv/bin/python backend/tools/evaluate_corpus.py \
 
 `before_rate` 和 `after_rate` 必须是 0–100 的有限数值。`evidence_url` 只接受不含 userinfo 的 `http/https` URL；query 与 fragment 的参数键会先忽略大小写及分隔符再检查，拒绝 `token`、`api_key`、`x-api-key`、`client_secret`、`access_token`、`authorization`、`X-Amz-Credential`、`X-Amz-Signature`、`password`、`secret` 等敏感参数。被拒绝的 URL 不会进入错误或报告。报告的动态标识符采用安全字符集并限长，不能注入 Markdown 图片或链接。
 
-报告同时逐 detector 和顶层逐论文（跨 detector）使用原始浮点值计算 `before_rate - after_rate` 的百分点变化、平均数、中位数、缺失值、配对样本量和近似 95% 置信范围，仅在最终展示时舍入。少于两个配对时置信范围不可估计。JSON 与 Markdown 输出路径必须不同，也不能覆盖三个输入 CSV；单个报告文件通过同目录临时文件原子替换。该描述性汇总不推断普遍效果；请保留每条 `evidence_url` 指向的合法导出证据，并不要向仓库提交论文正文、Cookie、API key 或检测器账号信息。
+报告同时逐 detector 和顶层逐论文（跨 detector）使用原始浮点值计算 `before_rate - after_rate` 的百分点变化、平均数、中位数、缺失值、配对样本量和近似 95% 置信范围，仅在最终展示时舍入。少于两个配对时置信范围不可估计。JSON 与 Markdown 输出路径必须不同，也不能覆盖三个输入 CSV；校验同时考虑已存在文件的 `samefile` 身份，以及同父目录下 NFC Unicode 规范化与大小写折叠后的等价文件名。评估后、原子替换前会再次校验，单个报告文件通过同目录临时文件原子替换。该描述性汇总不推断普遍效果；请保留每条 `evidence_url` 指向的合法导出证据，并不要向仓库提交论文正文、Cookie、API key 或检测器账号信息。

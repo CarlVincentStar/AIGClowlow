@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -548,3 +549,88 @@ def test_cli_rejects_output_path_that_resolves_to_an_input_file(tmp_path, input_
     assert completed.returncode != 0
     assert "must not overwrite an input CSV" in completed.stderr
     assert protected_path.read_text(encoding="utf-8") == original_contents
+
+
+@pytest.mark.parametrize("collision_kind", ["outputs", "output_input"])
+def test_cli_rejects_existing_paths_with_same_file_identity(tmp_path, collision_kind):
+    manifest = tmp_path / "manifest.csv"
+    detector_results = tmp_path / "detectors.csv"
+    blind_reviews = tmp_path / "reviews.csv"
+    _write_csv(manifest, MANIFEST_HEADERS, [])
+    _write_csv(detector_results, DETECTOR_HEADERS, [])
+    _write_csv(blind_reviews, REVIEW_HEADERS, [])
+    original_manifest = manifest.read_text(encoding="utf-8")
+    json_output = tmp_path / "report.json"
+    markdown_output = tmp_path / "report.md"
+    if collision_kind == "outputs":
+        json_output.write_text("existing report", encoding="utf-8")
+        os.link(json_output, markdown_output)
+    else:
+        os.link(manifest, json_output)
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "tools/evaluate_corpus.py",
+            "--manifest", str(manifest),
+            "--detectors", str(detector_results),
+            "--blind-review", str(blind_reviews),
+            "--json-output", str(json_output),
+            "--markdown-output", str(markdown_output),
+        ],
+        cwd=Path(__file__).parents[1],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode != 0
+    assert "filesystem-equivalent paths" in completed.stderr
+    assert manifest.read_text(encoding="utf-8") == original_manifest
+
+
+@pytest.mark.parametrize(
+    ("collision_kind", "first_name", "second_name"),
+    [
+        ("outputs", "report.json", "REPORT.JSON"),
+        ("outputs", "caf\N{LATIN SMALL LETTER E WITH ACUTE}.json", "cafe\N{COMBINING ACUTE ACCENT}.json"),
+        ("output_input", "manifest.csv", "MANIFEST.CSV"),
+        ("output_input", "caf\N{LATIN SMALL LETTER E WITH ACUTE}.csv", "cafe\N{COMBINING ACUTE ACCENT}.csv"),
+    ],
+)
+def test_cli_rejects_uncreated_casefold_and_unicode_equivalent_names(
+    tmp_path, collision_kind, first_name, second_name
+):
+    manifest = tmp_path / (first_name if collision_kind == "output_input" else "manifest.csv")
+    detector_results = tmp_path / "detectors.csv"
+    blind_reviews = tmp_path / "reviews.csv"
+    _write_csv(manifest, MANIFEST_HEADERS, [])
+    _write_csv(detector_results, DETECTOR_HEADERS, [])
+    _write_csv(blind_reviews, REVIEW_HEADERS, [])
+    original_manifest = manifest.read_text(encoding="utf-8")
+    if collision_kind == "outputs":
+        json_output = tmp_path / first_name
+        markdown_output = tmp_path / second_name
+    else:
+        json_output = tmp_path / second_name
+        markdown_output = tmp_path / "report.md"
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "tools/evaluate_corpus.py",
+            "--manifest", str(manifest),
+            "--detectors", str(detector_results),
+            "--blind-review", str(blind_reviews),
+            "--json-output", str(json_output),
+            "--markdown-output", str(markdown_output),
+        ],
+        cwd=Path(__file__).parents[1],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode != 0
+    assert "filesystem-equivalent paths" in completed.stderr
+    assert manifest.read_text(encoding="utf-8") == original_manifest
