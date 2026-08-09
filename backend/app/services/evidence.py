@@ -284,8 +284,8 @@ def evaluate_evidence(
     complete_detectors = [
         name
         for name, report in detectors.items()
-        if len(sample_ids) == MIN_SAMPLES
-        and report["sample_size"] == MIN_SAMPLES
+        if len(sample_ids) >= MIN_SAMPLES
+        and report["sample_size"] == len(sample_ids)
         and not report["duplicate_sample_rows"]
         and not report["unknown_sample_rows"]
     ]
@@ -305,8 +305,8 @@ def evaluate_evidence(
     if len(complete_detectors) < MIN_DETECTORS:
         missing_reasons.append(f"only {len(complete_detectors)}/{MIN_DETECTORS} complete external detectors")
     for name, report in detectors.items():
-        if report["sample_size"] < MIN_SAMPLES:
-            missing_reasons.append(f"{name} has {report['sample_size']}/{MIN_SAMPLES} complete paired samples")
+        if report["sample_size"] < len(sample_ids):
+            missing_reasons.append(f"{name} has {report['sample_size']}/{len(sample_ids)} complete paired samples")
         if report["duplicate_sample_rows"]:
             missing_reasons.append(f"{name} has duplicate detector rows: " + ", ".join(report["duplicate_sample_rows"]))
         if report["unknown_sample_rows"]:

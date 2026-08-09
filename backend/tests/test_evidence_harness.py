@@ -108,6 +108,62 @@ def test_evidence_harness_aggregates_real_exports_by_detector(tmp_path):
     assert "| paper-01 | 3 | 0 | 15.0 | 15.0 | 15.0 to 15.0 |" in markdown
 
 
+def test_evidence_harness_accepts_more_than_ten_fully_covered_samples(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    manifest_rows = list(csv.DictReader(manifest.open(encoding="utf-8")))
+    manifest_rows.append(
+        {
+            "sample_id": "paper-11",
+            "origin_type": "author-authorized",
+            "field": "physics",
+            "language": "zh",
+            "source_sha256": f"{11:064x}",
+        }
+    )
+    _write_csv(manifest, MANIFEST_HEADERS, manifest_rows)
+    detector_rows = list(csv.DictReader(detector_results.open(encoding="utf-8")))
+    detector_rows.extend(
+        {
+            "sample_id": "paper-11",
+            "detector": detector,
+            "measured_at": "2026-08-09T12:00:00Z",
+            "before_rate": "71",
+            "after_rate": "56",
+            "evidence_url": f"https://export.example/{detector}/paper-11",
+        }
+        for detector in ("detector-a", "detector-b", "detector-c")
+    )
+    _write_csv(detector_results, DETECTOR_HEADERS, detector_rows)
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    assert result["release_gate"] == "ready_for_review"
+    assert result["sample_count"] == 11
+    assert result["detector_count"] == 3
+    assert result["detectors"]["detector-a"]["sample_size"] == 11
+    assert result["missing_reasons"] == []
+
+
+def test_detector_gap_uses_actual_manifest_sample_count_as_denominator(tmp_path):
+    manifest, detector_results, blind_reviews = _full_corpus(tmp_path)
+    manifest_rows = list(csv.DictReader(manifest.open(encoding="utf-8")))
+    manifest_rows.append(
+        {
+            "sample_id": "paper-11",
+            "origin_type": "author-authorized",
+            "field": "physics",
+            "language": "zh",
+            "source_sha256": f"{11:064x}",
+        }
+    )
+    _write_csv(manifest, MANIFEST_HEADERS, manifest_rows)
+
+    result = evaluate_evidence(manifest, detector_results, blind_reviews)
+
+    assert result["release_gate"] == "blocked"
+    assert any("detector-a has 10/11 complete paired samples" in reason for reason in result["missing_reasons"])
+
+
 def test_evidence_harness_blocks_when_exports_and_reviews_are_below_threshold(tmp_path):
     manifest = tmp_path / "manifest.csv"
     detector_results = tmp_path / "detectors.csv"

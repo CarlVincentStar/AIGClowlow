@@ -2,7 +2,7 @@
 
 此目录是对真实样本、合法导出的外部检测器结果和盲审记录的离线汇总入口。它**不会**登录、调用、绕过或模拟任何外部检测器；Mock 流程和本地启发式也不构成外部证据。
 
-当前状态：`release_gate=blocked`。仓库没有 10 个已授权、可追溯的 manifest 样本及完整证据包（合法外部检测器导出和五份有效盲审）。因此不得把本项目描述为降低任何外部检测率。
+当前状态：`release_gate=blocked`。仓库没有至少 10 个已授权、可追溯的 manifest 样本及完整证据包（合法外部检测器导出和五份有效盲审）。因此不得把本项目描述为降低任何外部检测率。
 
 ## 填写与运行
 
@@ -17,7 +17,7 @@ cd /Users/qianfufu/Desktop/skills_distill/backend
   --out /tmp/evidence-report
 ```
 
-空模板会正常生成 `/tmp/evidence-report/evidence_report.json` 和 `.md`，并打印 `release_gate=blocked`。要达到最低审阅门槛，必须同时具备：10 篇唯一、完整且 SHA-256 可校验的授权样本；至少 3 个外部检测器各自覆盖这 10 篇的完整 before/after 配对（ISO 时间戳和 `http/https` 导出链接均有效，且无重复行）；以及至少 5 份唯一、引用 manifest 样本、分数为有限数值的盲审。满足这些验证门槛只会得到 `ready_for_review`，仍需独立审查，不能自动构成效果承诺。
+空模板会正常生成 `/tmp/evidence-report/evidence_report.json` 和 `.md`，并打印 `release_gate=blocked`。要达到最低审阅门槛，必须同时具备：至少 10 篇唯一、完整且 SHA-256 可校验的授权样本；至少 3 个外部检测器各自覆盖**全部有效 manifest 样本**的完整 before/after 配对（ISO 时间戳和 `http/https` 导出链接均有效，且无重复行）；以及至少 5 份唯一、引用 manifest 样本、分数为有限数值的盲审。满足这些验证门槛只会得到 `ready_for_review`，仍需独立审查，不能自动构成效果承诺。
 
 ## CSV 合同
 
