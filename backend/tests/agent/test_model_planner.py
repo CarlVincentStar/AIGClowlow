@@ -280,7 +280,24 @@ async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
 
     async def handler(request: httpx.Request) -> httpx.Response:
         seen.update(json.loads(request.content))
-        return _completion()
+        return _completion(
+            {
+                "schema_version": "1",
+                "action": "call_tool",
+                "tool_name": "rewrite.generate_candidates",
+                "arguments": {"segment_ids": [1], "candidate_count": 2},
+                "reason_summary": "Generate frozen candidates.",
+                "expected_observation": "Bounded candidate evidence.",
+            }
+        )
+
+    run = run_snapshot.model_copy(
+        update={
+            "constraints": run_snapshot.constraints.model_copy(
+                update={"candidate_count": 2}
+            )
+        }
+    )
 
     planner = ModelPlanner(
         base_url="https://planner.example/v1",
@@ -291,7 +308,14 @@ async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
         max_attempts=2,
         transport=httpx.MockTransport(handler),
     )
-    await planner.propose(PlannerContext(run=run_snapshot, facts={}, recent_events=[]))
+    decision = await planner.propose(
+        PlannerContext(
+            run=run,
+            facts={},
+            recent_events=[],
+            validation_error="repair the previous structured output",
+        )
+    )
 
     schema = seen["response_format"]["json_schema"]["schema"]
     _assert_transport_schema_is_recursively_closed(schema)
@@ -316,7 +340,10 @@ async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
     segment_ids = argument_shapes[1]["properties"]["segment_ids"]
     assert segment_ids == {"type": "array", "items": {"type": "integer"}}
     candidate = argument_shapes[2]["properties"]["candidate_count"]
-    assert candidate == {"type": "integer", "enum": [3]}
+    assert candidate == {"type": "integer", "enum": [2]}
+    system = json.loads(seen["messages"][0]["content"])
+    assert system["limits"]["candidate_count"] == 2
+    assert decision.arguments["candidate_count"] == 2
 
 
 @pytest.mark.asyncio

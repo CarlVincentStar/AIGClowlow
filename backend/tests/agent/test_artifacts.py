@@ -45,6 +45,25 @@ def test_snapshot_round_trip_is_private_and_preserves_source(tmp_path):
     assert os.stat(generation / "document.json").st_mode & 0o777 == 0o600
 
 
+def test_snapshot_roundtrip_persists_failure_code_and_loads_legacy_segment(tmp_path):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    document = _document()
+    document.segments[0].status = "failed"
+    document.segments[0].failure_code = "provider_call_rejected"
+    store.save(document)
+
+    restored, _ = store.load(document.doc_id)
+    assert restored.segments[0].failure_code == "provider_call_rejected"
+
+    generation = _current_generation_dir(store)
+    payload = json.loads((generation / "document.json").read_text())
+    payload["segments"][0].pop("failure_code")
+    (generation / "document.json").write_text(json.dumps(payload))
+
+    legacy, _ = store.load(document.doc_id)
+    assert legacy.segments[0].failure_code is None
+
+
 def _current_generation_dir(store, doc_id="doc-1"):
     directory = store.document_dir(doc_id)
     manifest = json.loads((directory / "current.json").read_text())

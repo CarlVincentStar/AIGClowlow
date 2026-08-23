@@ -9,6 +9,9 @@ These lock the segment-level semantics that v1.0 acceptance established:
   keeps the segment operable (status stays "done").
 """
 
+import pytest
+from pydantic import ValidationError
+
 from app.models.document import Segment
 
 
@@ -54,6 +57,7 @@ def test_mark_rewrite_started_invalidates_previous_result_and_decision():
         rewritten="旧改写",
         status="failed",
         error="old error",
+        failure_code="provider_call_rejected",
         accepted=True,
         quality_report=QualityReport(
             action="pass",
@@ -69,6 +73,7 @@ def test_mark_rewrite_started_invalidates_previous_result_and_decision():
 
     assert segment.status == "pending"
     assert segment.error is None
+    assert segment.failure_code is None
     assert segment.accepted is None
     assert segment.rewritten is None
     assert segment.quality_report is None
@@ -127,10 +132,15 @@ def test_failed_rewrite_after_prepare_does_not_keep_stale_quality_report():
     )
 
     mark_rewrite_started(segment)
-    mark_rewrite_failed(segment, "provider timeout")
+    mark_rewrite_failed(
+        segment,
+        "provider timeout",
+        failure_code="segment_execution_failed",
+    )
 
     assert segment.status == "failed"
     assert segment.error == "provider timeout"
+    assert segment.failure_code == "segment_execution_failed"
     assert segment.accepted is None
     assert segment.quality_report is None
     assert segment.rewritten is None
@@ -147,6 +157,7 @@ def test_mark_rewrite_done_always_requires_a_new_acceptance_decision():
         rewritten="旧改写",
         status="pending",
         accepted=True,
+        failure_code="quality_retry_exhausted",
     )
 
     mark_rewrite_done(segment, "新改写")
@@ -154,11 +165,34 @@ def test_mark_rewrite_done_always_requires_a_new_acceptance_decision():
     assert segment.status == "done"
     assert segment.rewritten == "新改写"
     assert segment.accepted is None
+    assert segment.failure_code is None
+
+
+def test_segment_failure_code_is_strict_and_backward_compatible():
+    legacy = Segment.model_validate(
+        {"seg_id": 1, "type": "paragraph", "text": "legacy"}
+    )
+    coded = Segment(
+        seg_id=2,
+        type="paragraph",
+        text="failed",
+        failure_code="provider_budget_exhausted",
+    )
+
+    assert legacy.failure_code is None
+    assert coded.model_dump(mode="json")["failure_code"] == (
+        "provider_budget_exhausted"
+    )
+    with pytest.raises(ValidationError):
+        Segment(
+            seg_id=3,
+            type="paragraph",
+            text="invalid",
+            failure_code="provider secret body",
+        )
 
 
 def test_skipped_segment_is_not_editable_even_when_protected_flag_missing():
-    import pytest
-
     from app.services.segment_state import ProtectedSegmentError, accept_segment, ensure_editable, reject_segment
 
     segment = Segment(

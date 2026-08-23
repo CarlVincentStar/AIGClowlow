@@ -189,7 +189,9 @@ class DeterministicPlanner:
             raise ValueError("candidate_count must be between one and three")
         if type(batch_size) is not int or not 1 <= batch_size <= _MAX_BATCH_SIZE:
             raise ValueError("batch_size must be between one and twenty")
-        self._candidate_count = candidate_count
+        # Compatibility-only constructor validation. Each proposal reads the
+        # repository-owned value from ``context.run.constraints``.
+        self._legacy_candidate_count = candidate_count
         self._batch_size = batch_size
 
     async def propose(self, context: PlannerContext) -> PlannerDecision:
@@ -249,7 +251,7 @@ class DeterministicPlanner:
                 _GENERATE,
                 arguments={
                     "segment_ids": list(scope[: self._batch_size]),
-                    "candidate_count": self._candidate_count,
+                    "candidate_count": run.constraints.candidate_count,
                 },
                 reason="Generate bounded candidates for the approved scope.",
                 observation="Candidate and integrity evidence for the selected segments.",
@@ -321,7 +323,7 @@ class DeterministicPlanner:
                 _RETRY,
                 arguments={
                     "segment_ids": list(retry_scope),
-                    "candidate_count": self._candidate_count,
+                    "candidate_count": run.constraints.candidate_count,
                 },
                 reason="Retry only explicitly retryable bounded segments.",
                 observation="Retry evidence for the selected segments.",

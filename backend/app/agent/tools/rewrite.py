@@ -39,6 +39,24 @@ class _ExecutionOutcome:
     error_code: str | None = None
 
 
+_NON_RETRYABLE_FAILURE_CODES = frozenset(
+    {
+        "provider_call_cancelled",
+        "provider_call_rejected",
+        "provider_budget_exhausted",
+        "quality_hard_failure",
+    }
+)
+_ERROR_PRIORITY = {
+    "provider_call_cancelled": 0,
+    "provider_call_rejected": 1,
+    "provider_budget_exhausted": 2,
+    "quality_hard_failure": 3,
+    "quality_retry_exhausted": 4,
+    "segment_execution_failed": 5,
+}
+
+
 def _segment_map(context: ToolContext) -> dict[int, Segment]:
     result: dict[int, Segment] = {}
     for segment in context.document.segments:
@@ -68,6 +86,8 @@ def _classify(segments: list[Segment]) -> dict[str, list[int]]:
             or report.action == "fail"
         ):
             groups["hard_failure_ids"].append(segment.seg_id)
+        elif segment.failure_code in _NON_RETRYABLE_FAILURE_CODES:
+            groups["review_ids"].append(segment.seg_id)
         elif report is not None and report.action == "retry":
             groups["retryable_ids"].append(segment.seg_id)
         elif report is not None and (
@@ -84,7 +104,7 @@ def _classify(segments: list[Segment]) -> dict[str, list[int]]:
             and bool((segment.rewritten or "").strip())
             and report.meaning_check_status == "passed"
             and report.integrity_status == "passed"
-            and report.evidence_level != "demo"
+            and report.evidence_level == "provider_review"
         ):
             groups["passed_ids"].append(segment.seg_id)
         elif segment.status == "failed":
@@ -123,7 +143,11 @@ async def _execute_one(context: ToolContext, segment: Segment) -> _ExecutionOutc
                 integrity_status="not_checked",
                 issues=["segment quality hard failure"],
             )
-            mark_rewrite_failed(segment, "segment quality hard failure")
+            mark_rewrite_failed(
+                segment,
+                "segment quality hard failure",
+                failure_code="quality_hard_failure",
+            )
             return _ExecutionOutcome(segment.seg_id, False, "quality_hard_failure")
         except QualityCheckRetry:
             if segment.quality_report is None:
@@ -134,22 +158,42 @@ async def _execute_one(context: ToolContext, segment: Segment) -> _ExecutionOutc
                     integrity_status="not_checked",
                     issues=["segment quality retry exhausted"],
                 )
-            mark_rewrite_failed(segment, "segment quality retry exhausted")
+            mark_rewrite_failed(
+                segment,
+                "segment quality retry exhausted",
+                failure_code="quality_retry_exhausted",
+            )
             return _ExecutionOutcome(segment.seg_id, False, "quality_retry_exhausted")
         except ProviderCallBudgetExhausted:
-            mark_rewrite_failed(segment, "provider call budget exhausted")
+            mark_rewrite_failed(
+                segment,
+                "provider call budget exhausted",
+                failure_code="provider_budget_exhausted",
+            )
             return _ExecutionOutcome(segment.seg_id, False, "provider_budget_exhausted")
         except ProviderCallCancelled:
-            mark_rewrite_failed(segment, "provider call cancelled")
+            mark_rewrite_failed(
+                segment,
+                "provider call cancelled",
+                failure_code="provider_call_cancelled",
+            )
             return _ExecutionOutcome(segment.seg_id, False, "provider_call_cancelled")
         except ProviderCallRejected:
-            mark_rewrite_failed(segment, "provider call rejected")
+            mark_rewrite_failed(
+                segment,
+                "provider call rejected",
+                failure_code="provider_call_rejected",
+            )
             return _ExecutionOutcome(segment.seg_id, False, "provider_call_rejected")
         except asyncio.CancelledError:
             mark_rewrite_failed(segment, "segment rewrite cancelled")
             raise
         except Exception:
-            mark_rewrite_failed(segment, "segment rewrite failed")
+            mark_rewrite_failed(
+                segment,
+                "segment rewrite failed",
+                failure_code="segment_execution_failed",
+            )
             return _ExecutionOutcome(segment.seg_id, False, "segment_execution_failed")
 
 
@@ -162,11 +206,27 @@ def _execution_result(
     candidate_count: int,
     before_segments: dict[int, Segment],
 ) -> ToolResult:
-    succeeded = [item.segment_id for item in outcomes if item.succeeded]
-    failed = [item.segment_id for item in outcomes if not item.succeeded]
+    requested = set(requested_ids)
+    canonical_requested_ids = [
+        segment_id
+        for segment_id in context.run.constraints.authorized_editable_ids
+        if segment_id in requested
+    ]
+    succeeded_ids = {item.segment_id for item in outcomes if item.succeeded}
+    failed_ids = {item.segment_id for item in outcomes if not item.succeeded}
+    succeeded = [
+        segment_id
+        for segment_id in canonical_requested_ids
+        if segment_id in succeeded_ids
+    ]
+    failed = [
+        segment_id for segment_id in canonical_requested_ids if segment_id in failed_ids
+    ]
     errors = [item.error_code for item in outcomes if item.error_code]
     segments_by_id = _segment_map(context)
-    requested_segments = [segments_by_id[segment_id] for segment_id in requested_ids]
+    requested_segments = [
+        segments_by_id[segment_id] for segment_id in canonical_requested_ids
+    ]
     evidence_refs = tuple(
         _evidence_ref(context, segment)
         for segment in requested_segments
@@ -204,14 +264,14 @@ def _execution_result(
 
     if retry:
         facts = {
-            "retried_ids": requested_ids,
+            "retried_ids": canonical_requested_ids,
             "retried_count": len(succeeded),
             "failed_count": len(failed),
             **_classify(requested_segments),
         }
     else:
         facts = {
-            "generated_ids": requested_ids,
+            "generated_ids": canonical_requested_ids,
             "generated_count": len(succeeded),
             "failed_ids": failed,
             "failed_count": len(failed),
@@ -226,7 +286,10 @@ def _execution_result(
             mutations=mutations,
         )
 
-    code = errors[0] if errors else "segment_execution_failed"
+    code = min(
+        errors or ["segment_execution_failed"],
+        key=lambda item: _ERROR_PRIORITY.get(item, len(_ERROR_PRIORITY)),
+    )
     error_metadata = {
         "quality_hard_failure": (
             "one or more segment rewrites failed a hard quality check",
@@ -364,10 +427,13 @@ class RetrySegmentsTool:
             return rejected("document_scope_mismatch", "document scope does not match the run")
         segments = [by_id[segment_id] for segment_id in arguments.segment_ids]
         if any(
-            segment.status != "failed"
-            and not (
-                segment.quality_report is not None
-                and segment.quality_report.action == "retry"
+            segment.failure_code in _NON_RETRYABLE_FAILURE_CODES
+            or (
+                segment.status != "failed"
+                and not (
+                    segment.quality_report is not None
+                    and segment.quality_report.action == "retry"
+                )
             )
             for segment in segments
         ):

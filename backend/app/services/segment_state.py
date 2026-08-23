@@ -7,7 +7,7 @@ export-text semantics that v1.0 established. All mutators operate on a
 
 from __future__ import annotations
 
-from app.models.document import Segment
+from app.models.document import Segment, SegmentFailureCode
 from app.services.text_cleanup import strip_legacy_mock_prefix
 
 
@@ -37,6 +37,7 @@ def mark_rewrite_started(segment: Segment) -> None:
     segment.status = "pending"
     segment.rewritten = None
     segment.error = None
+    segment.failure_code = None
     segment.accepted = None
     segment.quality_report = None
 
@@ -51,6 +52,7 @@ def mark_skipped(segment: Segment) -> None:
     segment.rewritten = segment.text
     segment.status = "skipped"
     segment.error = None
+    segment.failure_code = None
     segment.accepted = None
     segment.quality_report = None
 
@@ -59,14 +61,20 @@ def mark_rewrite_done(segment: Segment, rewritten: str) -> None:
     segment.rewritten = rewritten
     segment.status = "done"
     segment.error = None
+    segment.failure_code = None
     # Every provider result requires a fresh human decision, even if a dirty or
     # legacy caller skipped the normal mark_rewrite_started transition.
     segment.accepted = None
 
 
-def mark_rewrite_failed(segment: Segment, error: str) -> None:
+def mark_rewrite_failed(
+    segment: Segment,
+    error: str,
+    failure_code: SegmentFailureCode | None = None,
+) -> None:
     segment.status = "failed"
     segment.error = error
+    segment.failure_code = failure_code
 
 
 def accept_segment(segment: Segment, rewritten: str) -> None:
@@ -82,6 +90,7 @@ def accept_segment(segment: Segment, rewritten: str) -> None:
     segment.status = "done"
     segment.accepted = True
     segment.error = None
+    segment.failure_code = None
 
 
 def reject_segment(segment: Segment) -> None:
@@ -92,6 +101,7 @@ def reject_segment(segment: Segment) -> None:
     segment.status = "done"
     segment.accepted = False
     segment.error = None
+    segment.failure_code = None
 
 
 def can_bulk_accept(segment: Segment) -> bool:

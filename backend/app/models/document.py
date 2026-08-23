@@ -6,6 +6,14 @@ from pydantic import BaseModel, Field, field_validator
 
 SegmentType = Literal["heading", "paragraph", "table_cell", "caption"]
 SegmentStatus = Literal["pending", "done", "failed", "skipped"]
+SegmentFailureCode = Literal[
+    "provider_budget_exhausted",
+    "provider_call_cancelled",
+    "provider_call_rejected",
+    "quality_hard_failure",
+    "quality_retry_exhausted",
+    "segment_execution_failed",
+]
 PlaceholderKind = Literal["image", "table", "equation"]
 EvidenceLevel = Literal["demo", "local_heuristic", "provider_review", "external_detector"]
 MeaningCheckStatus = Literal["not_checked", "needs_review", "passed", "failed"]
@@ -50,6 +58,7 @@ class Segment(BaseModel):
     rewritten: str | None = None
     status: SegmentStatus = "pending"
     error: str | None = None
+    failure_code: SegmentFailureCode | None = None
     quality_report: QualityReport | None = None
     accepted: bool | None = None
 

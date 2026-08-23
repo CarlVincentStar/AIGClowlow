@@ -199,7 +199,7 @@ def test_policy_rejects_provider_budget_and_computes_retry_default(run_snapshot)
 
 @pytest.mark.parametrize("tool", ["rewrite.generate_candidates", "rewrite.retry_segments"])
 @pytest.mark.parametrize("requested", [2, 3])
-def test_policy_freezes_explicit_candidate_count_to_configured_limit(run_snapshot, tool, requested):
+def test_policy_rejects_candidate_count_outside_frozen_run_limit(run_snapshot, tool, requested):
     result = AgentPolicy(candidate_count=1).evaluate(
         run_snapshot,
         decision(tool, {"segment_ids": [1], "candidate_count": requested}),
@@ -210,23 +210,40 @@ def test_policy_freezes_explicit_candidate_count_to_configured_limit(run_snapsho
 
 
 @pytest.mark.parametrize("tool", ["rewrite.generate_candidates", "rewrite.retry_segments"])
-def test_policy_requires_exactly_configured_candidate_count(run_snapshot, tool):
+def test_policy_uses_frozen_run_candidate_count_not_constructor(run_snapshot, tool):
     result = AgentPolicy(candidate_count=3).evaluate(
         run_snapshot,
         decision(tool, {"segment_ids": [1], "candidate_count": 1}),
         PolicyContext(),
     )
-    assert result.code == "invalid_arguments"
+    assert result.allowed is True
+    assert result.provider_call_cost == 1
 
 
-def test_policy_configured_three_costs_three_provider_calls(run_snapshot):
-    result = AgentPolicy(candidate_count=3).evaluate(
-        run_snapshot,
-        decision("rewrite.generate_candidates", {"segment_ids": [1], "candidate_count": 3}),
+def test_policy_frozen_run_count_controls_exact_validation_default_and_cost(run_snapshot):
+    run = run_snapshot.model_copy(
+        update={
+            "constraints": run_snapshot.constraints.model_copy(
+                update={"candidate_count": 2}
+            )
+        }
+    )
+    policy = AgentPolicy(candidate_count=3)
+    explicit = policy.evaluate(
+        run,
+        decision("rewrite.generate_candidates", {"segment_ids": [1], "candidate_count": 2}),
         PolicyContext(),
     )
-    assert result.allowed is True
-    assert result.provider_call_cost == 3
+    defaulted = policy.evaluate(
+        run,
+        decision("rewrite.retry_segments", {"segment_ids": [1]}),
+        PolicyContext(),
+    )
+
+    assert explicit.allowed is True
+    assert explicit.provider_call_cost == 2
+    assert defaulted.allowed is True
+    assert defaulted.provider_call_cost == 2
 
 
 def test_provider_call_allowed_is_a_pure_single_call_gate(run_snapshot):

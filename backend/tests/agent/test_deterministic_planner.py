@@ -269,8 +269,15 @@ async def test_deterministic_planner_retries_only_retryable_safe_ids(run_snapsho
             "evaluated_ids": [1],
         },
     }
-    result = await DeterministicPlanner(candidate_count=2).propose(
-        PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
+    run = run_snapshot.model_copy(
+        update={
+            "constraints": run_snapshot.constraints.model_copy(
+                update={"candidate_count": 2}
+            )
+        }
+    )
+    result = await DeterministicPlanner(candidate_count=3).propose(
+        PlannerContext(run=run, facts=facts, recent_events=[])
     )
     assert result.tool_name == "rewrite.retry_segments"
     assert result.arguments == {"segment_ids": [1], "candidate_count": 2}
@@ -294,7 +301,11 @@ async def test_deterministic_planner_caps_batches_and_ignores_fact_candidate_cou
     run = run_snapshot.model_copy(
         update={
             "constraints": run_snapshot.constraints.model_copy(
-                update={"protected_seg_ids": (), "authorized_editable_ids": tuple(range(1, 31))}
+                update={
+                    "protected_seg_ids": (),
+                    "authorized_editable_ids": tuple(range(1, 31)),
+                    "candidate_count": 2,
+                }
             )
         }
     )
@@ -308,7 +319,7 @@ async def test_deterministic_planner_caps_batches_and_ignores_fact_candidate_cou
         PlannerContext(run=run, facts=facts, recent_events=[])
     )
     assert result.tool_name == "rewrite.generate_candidates"
-    assert result.arguments == {"segment_ids": ids[:20], "candidate_count": 3}
+    assert result.arguments == {"segment_ids": ids[:20], "candidate_count": 2}
 
 
 @pytest.mark.asyncio

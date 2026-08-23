@@ -157,7 +157,9 @@ class AgentPolicy:
             raise ValueError("candidate_count must be between one and three")
         if type(batch_size) is not int or not 1 <= batch_size <= _MAX_BATCH_SIZE:
             raise ValueError("batch_size must be between one and twenty")
-        self._candidate_count = candidate_count
+        # Compatibility-only constructor validation. Policy authority comes
+        # from the immutable run snapshot passed to ``evaluate``.
+        self._legacy_candidate_count = candidate_count
         self._batch_size = batch_size
 
     def evaluate(
@@ -228,12 +230,13 @@ class AgentPolicy:
             if ids is None:
                 return _result("invalid_arguments")
             if tool_name in _CANDIDATE_TOOLS:
+                frozen_candidate_count = run.constraints.candidate_count
                 count = _candidate_count(
                     decision,
                     required=tool_name == "rewrite.generate_candidates",
-                    default=self._candidate_count,
+                    default=frozen_candidate_count,
                 )
-                if count is None or count != self._candidate_count:
+                if count is None or count != frozen_candidate_count:
                     return _result("invalid_arguments")
             requested = set(ids)
             protected = set(run.constraints.protected_seg_ids)

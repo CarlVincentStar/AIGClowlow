@@ -28,7 +28,8 @@ _STYLE_FINGERPRINT = re.compile(r"^自定义风格样例特征：平均句长约
 _STYLE_FALLBACK = "自定义风格样例特征：句子特征不足，按默认学术风格处理。"
 _UNSUPPORTED_FSYNC_ERRNOS = frozenset(item for item in (errno.EINVAL, getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None)) if item is not None)
 _DOC_FIELDS = {"doc_id", "filename", "uploaded_at", "language", "segments", "placeholders", "meta"}
-_SEGMENT_FIELDS = {"seg_id", "type", "level", "text", "protected", "source_ref", "rewritten", "status", "error", "quality_report", "accepted"}
+_SEGMENT_FIELDS = {"seg_id", "type", "level", "text", "protected", "source_ref", "rewritten", "status", "error", "failure_code", "quality_report", "accepted"}
+_LEGACY_SEGMENT_FIELDS = _SEGMENT_FIELDS - {"failure_code"}
 _PLACEHOLDER_FIELDS = {"after_seg_id", "kind", "ref", "rows", "cols", "cell_seg_ids", "content_type", "data_base64"}
 _QUALITY_FIELDS = {"action", "evidence_level", "meaning_check_status", "overall_score", "changed_ratio", "attempts", "issues", "retry_hint", "risk_before", "risk_after", "risk_delta", "selected_candidate", "candidate_count", "candidate_scores", "integrity_status", "integrity_issues", "integrity_anchors_before", "integrity_anchors_after"}
 _GENERATION_NAME = re.compile(r"^generation-[0-9a-f]{32}$")
@@ -93,7 +94,11 @@ def _strict_document_payload(payload: Any) -> None:
     if not isinstance(payload["segments"], list) or not isinstance(payload["placeholders"], list):
         raise CorruptArtifact("document collections have invalid shape")
     for segment in payload["segments"]:
-        if not isinstance(segment, dict) or set(segment) != _SEGMENT_FIELDS:
+        segment_fields = frozenset(segment) if isinstance(segment, dict) else frozenset()
+        if not isinstance(segment, dict) or segment_fields not in {
+            frozenset(_SEGMENT_FIELDS),
+            frozenset(_LEGACY_SEGMENT_FIELDS),
+        }:
             raise CorruptArtifact("segment contains unknown fields")
         if not isinstance(segment["quality_report"], (dict, type(None))):
             raise CorruptArtifact("quality report has invalid shape")

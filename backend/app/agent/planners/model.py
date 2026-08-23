@@ -574,7 +574,9 @@ class ModelPlanner:
         self._api_key = api_key
         self.model = model
         self.timeout = _validated_timeout(timeout)
-        self.candidate_count = _validated_limit(
+        # Kept only to reject invalid legacy construction. Request schemas and
+        # response validation always use the repository-owned run snapshot.
+        self._legacy_candidate_count = _validated_limit(
             candidate_count, upper=_MAX_CANDIDATE_COUNT
         )
         self.batch_size = _validated_limit(batch_size, upper=_MAX_BATCH_SIZE)
@@ -586,7 +588,8 @@ class ModelPlanner:
         if self._closed:
             raise PlannerOutputError(_REQUEST_ERROR)
         try:
-            schema = _decision_schema(candidate_count=self.candidate_count)
+            candidate_count = context.run.constraints.candidate_count
+            schema = _decision_schema(candidate_count=candidate_count)
             body = {
                 "model": self.model,
                 "messages": [
@@ -595,7 +598,7 @@ class ModelPlanner:
                         "content": _json_content(
                             _system_contract(
                                 context,
-                                candidate_count=self.candidate_count,
+                                candidate_count=candidate_count,
                                 batch_size=self.batch_size,
                                 max_attempts=self.max_attempts,
                                 schema=schema,
@@ -645,7 +648,7 @@ class ModelPlanner:
                     payload = await _read_bounded_response(response)
             return _parse_decision(
                 payload,
-                candidate_count=self.candidate_count,
+                candidate_count=candidate_count,
                 batch_size=self.batch_size,
             )
         except PlannerOutputError:

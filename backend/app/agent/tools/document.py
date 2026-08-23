@@ -62,7 +62,7 @@ class InspectDocumentTool:
                 "protected_seg_ids": protected_ordered,
                 "heading_ids": heading_ids,
                 "heading_count": len(heading_ids),
-                "language": context.run.constraints.language,
+                "language": context.document.language,
                 "style_sample_configured": context.run.constraints.style_sample_configured,
             },
         )
