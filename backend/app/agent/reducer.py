@@ -141,7 +141,9 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
             or resolution not in checkpoint.allowed_resolutions
         ):
             raise _invalid()
-        if resolution in {"enter_manual_review", "end_run_for_manual_review"}:
+        if resolution == "end_run_for_manual_review" or (
+            checkpoint.kind == "final_review" and resolution == "enter_manual_review"
+        ):
             has_errors = _fact(payload, "has_errors")
             if type(has_errors) is not bool:
                 raise _invalid()

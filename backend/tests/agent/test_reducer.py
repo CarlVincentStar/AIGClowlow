@@ -396,6 +396,37 @@ def test_end_manual_review_requires_boolean_has_errors():
     assert state.open_checkpoint is not None
 
 
+def test_enter_manual_review_is_nonterminal_for_nonfinal_checkpoint():
+    state = reduce_event(snapshot(), event("run.created", 1))
+    state = reduce_event(
+        state,
+        event(
+            "checkpoint.requested",
+            2,
+            payload={
+                "checkpoint_id": "cp-1",
+                "kind": "review",
+                "reason": "Needs review.",
+                "allowed_resolutions": ["enter_manual_review"],
+            },
+        ),
+    )
+    state = reduce_event(
+        state,
+        event(
+            "checkpoint.resolved",
+            3,
+            payload={
+                "checkpoint_id": "cp-1",
+                "resolution": "enter_manual_review",
+                "has_errors": True,
+            },
+        ),
+    )
+    assert state.status == "planning"
+    assert state.open_checkpoint is None
+
+
 def test_pause_resume_preserves_checkpoint_and_restores_human_wait_state():
     state = reduce_event(snapshot(), event("run.created", 1))
     state = reduce_event(
