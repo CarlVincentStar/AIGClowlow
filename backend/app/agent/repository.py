@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .domain import AgentEvent, AgentRunSnapshot
 from .redaction import redact_event_payload
@@ -24,6 +24,10 @@ class DuplicateRun(RepositoryError):
     """A run identifier is already persisted."""
 
 
+class ActiveRunConflict(RepositoryError):
+    """A document already has an active run."""
+
+
 class ConcurrentUpdate(RepositoryError):
     """An optimistic version or event sequence conflict occurred."""
 
@@ -32,9 +36,19 @@ class DuplicateToolCall(RepositoryError):
     """An idempotency key was already used for this run."""
 
 
+class LeaseLost(RepositoryError):
+    """The caller no longer owns a live run lease."""
+
+
+class InvalidEventTime(RepositoryError):
+    """An event timestamp cannot be applied to the stored run timeline."""
+
+
 _TERMINAL = {"completed", "completed_with_errors", "cancelled", "failed"}
 _MAX_TTL_SECONDS = 7 * 24 * 60 * 60
 _MAX_OWNER_LENGTH = 128
+# Event timestamps may lead the operational commit clock by at most five minutes.
+_MAX_EVENT_FUTURE_SKEW = timedelta(minutes=5)
 
 
 def _utc(value: datetime, *, name: str) -> datetime:
@@ -63,8 +77,14 @@ def _snapshot_json(snapshot: AgentRunSnapshot) -> str:
 
 
 class AgentRepository:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, clock: Callable[[], datetime] | None = None):
         self.path = Path(path)
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        if not callable(self._clock):
+            raise ValueError("clock must be callable")
+
+    def _commit_time(self) -> datetime:
+        return _utc(self._clock(), name="repository clock")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -97,6 +117,9 @@ class AgentRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_runs_doc_status
                   ON agent_runs(doc_id, status);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_doc_active
+                  ON agent_runs(doc_id)
+                  WHERE status IN ('queued', 'planning', 'executing', 'awaiting_human', 'paused');
                 CREATE TABLE IF NOT EXISTS agent_events (
                   event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                   run_id TEXT NOT NULL REFERENCES agent_runs(run_id) ON DELETE CASCADE,
@@ -115,14 +138,22 @@ class AgentRepository:
                   checkpoint_json TEXT NOT NULL,
                   resolved_at TEXT
                 );
+                CREATE INDEX IF NOT EXISTS idx_agent_checkpoints_run_id
+                  ON agent_checkpoints(run_id);
                 """
             )
             connection.commit()
 
     def create_run(self, snapshot: AgentRunSnapshot) -> None:
         snapshot = AgentRunSnapshot.model_validate(snapshot)
+        commit_time = self._commit_time()
         with self._connection() as connection:
             try:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute(
+                    "SELECT 1 FROM agent_runs WHERE run_id = ?", (snapshot.run_id,)
+                ).fetchone():
+                    raise DuplicateRun("run could not be created")
                 connection.execute(
                     """INSERT INTO agent_runs
                     (run_id, doc_id, status, version, last_sequence, snapshot_json,
@@ -136,15 +167,20 @@ class AgentRepository:
                         snapshot.last_sequence,
                         _snapshot_json(snapshot),
                         _iso(snapshot.created_at),
-                        _iso(snapshot.updated_at),
+                        _iso(commit_time),
                         snapshot.lease_owner,
                         _iso(snapshot.lease_expires_at) if snapshot.lease_expires_at else None,
                         _iso(snapshot.heartbeat_at) if snapshot.heartbeat_at else None,
                     ),
                 )
                 connection.commit()
+            except (DuplicateRun, ActiveRunConflict):
+                connection.rollback()
+                raise
             except sqlite3.IntegrityError as exc:
                 connection.rollback()
+                if "agent_runs.doc_id" in str(exc):
+                    raise ActiveRunConflict("active run already exists") from exc
                 raise DuplicateRun("run could not be created") from exc
 
     @staticmethod
@@ -211,20 +247,54 @@ class AgentRepository:
             )
 
     def append_event(self, event: AgentEvent, expected_version: int) -> AgentRunSnapshot:
+        return self._append_event(event, expected_version)
+
+    def append_event_guarded(
+        self,
+        event: AgentEvent,
+        expected_version: int,
+        owner: str,
+        now: datetime,
+    ) -> AgentRunSnapshot:
+        owner, now, _ = self._lease_args(owner, now, 1)
+        return self._append_event(event, expected_version, lease_owner=owner, lease_now=now)
+
+    def _append_event(
+        self,
+        event: AgentEvent,
+        expected_version: int,
+        *,
+        lease_owner: str | None = None,
+        lease_now: datetime | None = None,
+    ) -> AgentRunSnapshot:
         if type(expected_version) is not int or expected_version < 0:
             raise ValueError("expected_version must be a nonnegative integer")
         sanitized = self._validated_redacted_event(AgentEvent.model_validate(event))
         with self._connection() as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                commit_time = self._commit_time()
                 row = connection.execute("SELECT * FROM agent_runs WHERE run_id = ?", (sanitized.run_id,)).fetchone()
                 if row is None:
                     raise RunNotFound("run not found")
                 snapshot = self._snapshot_from_row(row)
+                if lease_owner is not None:
+                    expiry = _parse_iso(row["lease_expires_at"])
+                    if (
+                        row["lease_owner"] != lease_owner
+                        or expiry is None
+                        or expiry <= lease_now
+                    ):
+                        raise LeaseLost("run lease is no longer held")
                 if snapshot.version != expected_version:
                     raise ConcurrentUpdate("run version is stale")
                 if sanitized.sequence != snapshot.last_sequence + 1:
                     raise ConcurrentUpdate("event sequence is stale")
+                if (
+                    sanitized.created_at < snapshot.updated_at
+                    or sanitized.created_at > commit_time + _MAX_EVENT_FUTURE_SKEW
+                ):
+                    raise InvalidEventTime("event timestamp is outside the run timeline")
                 if sanitized.idempotency_key is not None:
                     existing = connection.execute(
                         "SELECT 1 FROM agent_events WHERE run_id = ? AND idempotency_key = ?",
@@ -256,13 +326,13 @@ class AgentRepository:
                         new_snapshot.version,
                         new_snapshot.last_sequence,
                         _snapshot_json(new_snapshot),
-                        _iso(new_snapshot.updated_at),
+                        _iso(commit_time),
                         sanitized.run_id,
                     ),
                 )
+                result = new_snapshot
                 connection.commit()
-                row = connection.execute("SELECT * FROM agent_runs WHERE run_id = ?", (sanitized.run_id,)).fetchone()
-                return self._snapshot_from_row(row)
+                return result
             except (ConcurrentUpdate, DuplicateToolCall, RunNotFound, RepositoryError):
                 connection.rollback()
                 raise

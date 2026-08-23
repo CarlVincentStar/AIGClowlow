@@ -1,14 +1,24 @@
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sqlite3
 
 import pytest
 
 from app.agent.domain import AgentEvent, AgentRunSnapshot
-from app.agent.repository import AgentRepository, ConcurrentUpdate, DuplicateRun, DuplicateToolCall
+from app.agent.repository import (
+    ActiveRunConflict,
+    AgentRepository,
+    ConcurrentUpdate,
+    DuplicateRun,
+    DuplicateToolCall,
+    InvalidEventTime,
+    LeaseLost,
+)
 
 
 UTC = timezone.utc
+COMMIT_TIME = datetime(2026, 8, 23, 12, 30, tzinfo=UTC)
 
 
 def make_run(run_id="run-1", doc_id="doc-1", **overrides):
@@ -39,8 +49,8 @@ def event(run_id="run-1", sequence=1, event_type="run.created", *, key=None, pay
     )
 
 
-def setup_repo(tmp_path):
-    repo = AgentRepository(tmp_path / "agent.sqlite3")
+def setup_repo(tmp_path, *, clock=lambda: COMMIT_TIME):
+    repo = AgentRepository(tmp_path / "agent.sqlite3", clock=clock)
     repo.initialize()
     repo.create_run(make_run())
     return repo
@@ -69,6 +79,8 @@ def test_initialize_creates_exact_schema_foreign_keys_and_wal(tmp_path):
         assert {"agent_runs", "agent_events", "agent_checkpoints"} <= tables
         indexes = {row[1] for row in connection.execute("pragma index_list(agent_runs)")}
         assert "idx_agent_runs_doc_status" in indexes
+        checkpoint_indexes = {row[1] for row in connection.execute("pragma index_list(agent_checkpoints)")}
+        assert "idx_agent_checkpoints_run_id" in checkpoint_indexes
         assert connection.execute("pragma foreign_key_list(agent_events)").fetchone()[2] == "agent_runs"
         assert connection.execute("pragma journal_mode").fetchone()[0].lower() == "wal"
         run_columns = [row[1] for row in connection.execute("pragma table_info(agent_runs)")]
@@ -223,14 +235,114 @@ def test_get_run_overlays_authoritative_lease_columns(tmp_path):
 
 def test_active_query_returns_newest_nonterminal_run_and_stale_ordering(tmp_path):
     repo = setup_repo(tmp_path)
-    repo.create_run(make_run("run-2", "doc-1"))
+    repo.create_run(make_run("run-2", "doc-1", status="completed"))
     repo.create_run(make_run("run-3", "doc-2"))
     now = datetime(2026, 8, 23, tzinfo=UTC)
     repo.acquire_lease("run-1", "a", now, ttl_seconds=1)
-    repo.acquire_lease("run-2", "b", now, ttl_seconds=1)
     repo.acquire_lease("run-3", "c", now, ttl_seconds=30)
-    assert repo.find_active_run_for_document("doc-1").run_id == "run-2"
-    assert [run.run_id for run in repo.list_stale_active_runs(now + timedelta(seconds=2))] == ["run-1", "run-2"]
+    assert repo.find_active_run_for_document("doc-1").run_id == "run-1"
+    assert [run.run_id for run in repo.list_stale_active_runs(now + timedelta(seconds=2))] == ["run-1"]
+
+
+def test_active_run_partial_unique_index_allows_only_one_active_run(tmp_path):
+    path = tmp_path / "agent.sqlite3"
+    first = AgentRepository(path, clock=lambda: COMMIT_TIME)
+    second = AgentRepository(path, clock=lambda: COMMIT_TIME)
+    first.initialize()
+    second.initialize()
+
+    def create(repo, run_id):
+        try:
+            repo.create_run(make_run(run_id, "same-doc"))
+            return "created"
+        except Exception as exc:
+            return type(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda item: create(item[0], item[1]), [(first, "run-a"), (second, "run-b")]))
+    assert results.count("created") == 1
+    assert results.count(ActiveRunConflict) == 1
+    assert first.find_active_run_for_document("same-doc") is not None
+    terminal = make_run("run-terminal", "same-doc", status="completed")
+    first.create_run(terminal)
+
+
+def test_guarded_append_is_fenced_after_lease_takeover(tmp_path):
+    repo = setup_repo(tmp_path)
+    now = datetime(2026, 8, 23, 12, tzinfo=UTC)
+    assert repo.acquire_lease("run-1", "worker-a", now, ttl_seconds=30)
+    assert repo.list_stale_active_runs(now + timedelta(seconds=31))[0].run_id == "run-1"
+    assert repo.acquire_lease("run-1", "worker-b", now + timedelta(seconds=31), ttl_seconds=30)
+    with pytest.raises(LeaseLost):
+        repo.append_event_guarded(event(), expected_version=0, owner="worker-a", now=now + timedelta(seconds=31))
+    assert repo.list_events("run-1") == []
+    result = repo.append_event_guarded(event(), expected_version=0, owner="worker-b", now=now + timedelta(seconds=31))
+    assert result.version == 1
+
+
+def test_guarded_append_does_not_allow_recovery_to_reacquire_or_pause_after_takeover(tmp_path):
+    repo = setup_repo(tmp_path)
+    now = datetime(2026, 8, 23, 12, tzinfo=UTC)
+    assert repo.acquire_lease("run-1", "worker-a", now, ttl_seconds=1)
+    stale_at = now + timedelta(seconds=2)
+    assert repo.list_stale_active_runs(stale_at)[0].run_id == "run-1"
+    assert repo.acquire_lease("run-1", "worker-b", stale_at, ttl_seconds=30)
+    assert not repo.acquire_lease("run-1", "recovery", stale_at, ttl_seconds=30)
+    with pytest.raises(LeaseLost):
+        repo.append_event_guarded(
+            event(), expected_version=0, owner="recovery", now=stale_at
+        )
+    assert repo.get_run("run-1").version == 0
+
+
+def test_repository_uses_commit_clock_for_operational_updated_at(tmp_path):
+    repo = setup_repo(tmp_path, clock=lambda: COMMIT_TIME)
+    created = datetime(2026, 8, 23, 12, 1, tzinfo=UTC)
+    result = repo.append_event(event(created_at=created), expected_version=0)
+    assert result.updated_at == created
+    with sqlite3.connect(tmp_path / "agent.sqlite3") as connection:
+        operational = connection.execute("select updated_at from agent_runs").fetchone()[0]
+        assert operational == COMMIT_TIME.isoformat()
+    assert repo.get_run("run-1").updated_at == created
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    [
+        datetime(2026, 8, 23, 11, 59, tzinfo=UTC),
+        datetime(2026, 8, 23, 12, 36, tzinfo=UTC),
+    ],
+)
+def test_event_time_out_of_order_or_too_far_future_rolls_back(tmp_path, created_at):
+    repo = setup_repo(tmp_path, clock=lambda: COMMIT_TIME)
+    repo.append_event(event(created_at=datetime(2026, 8, 23, 12, 1, tzinfo=UTC)), expected_version=0)
+    with pytest.raises(InvalidEventTime):
+        repo.append_event(event(sequence=2, event_type="plan.proposed", created_at=created_at), expected_version=1)
+    assert repo.get_run("run-1").version == 1
+    assert len(repo.list_events("run-1")) == 1
+
+
+def test_completion_retention_uses_commit_time_not_event_time(tmp_path):
+    repo = setup_repo(tmp_path, clock=lambda: COMMIT_TIME)
+    repo.append_event(event(created_at=datetime(2026, 8, 23, 12, 1, tzinfo=UTC)), expected_version=0)
+    repo.append_event(event(sequence=2, event_type="run.completed", created_at=datetime(2026, 8, 23, 12, 2, tzinfo=UTC)), expected_version=1)
+    assert repo.cleanup_audit_before(COMMIT_TIME + timedelta(seconds=1)) == 1
+
+
+def test_append_builds_return_before_commit_without_post_commit_read(tmp_path, monkeypatch):
+    repo = setup_repo(tmp_path)
+    calls = 0
+    original = repo._snapshot_from_row
+
+    def counted(row):
+        nonlocal calls
+        calls += 1
+        return original(row)
+
+    monkeypatch.setattr(repo, "_snapshot_from_row", counted)
+    returned = repo.append_event(event(), expected_version=0)
+    assert returned.version == 1
+    assert calls == 1
 
 
 def test_active_query_excludes_terminal_runs_and_never_leased_work(tmp_path):
