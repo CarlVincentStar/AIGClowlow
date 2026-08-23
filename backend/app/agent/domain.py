@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Annotated, Any, Literal
+from math import isfinite
+from typing import Annotated, Any, Literal, Self, Union
 
 from pydantic import (
     BaseModel,
@@ -11,6 +14,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import TypeAliasType
 
 from app.models.rewrite import (
     ChangeDensity,
@@ -79,20 +83,105 @@ EvidenceRef = Annotated[
     BeforeValidator(_strip_text),
     Field(min_length=1, max_length=256),
 ]
+JsonValue = TypeAliasType(
+    "JsonValue",
+    Union[
+        None,
+        bool,
+        int,
+        float,
+        str,
+        list["JsonValue"],
+        tuple["JsonValue", ...],
+        dict[str, "JsonValue"],
+    ],
+)
+JsonObject = TypeAliasType("JsonObject", dict[str, JsonValue])
+
+
+class FrozenJsonObject(dict[str, Any]):
+    """A dict-shaped JSON object that rejects all in-place mutations."""
+
+    def __init__(self, values: Mapping[str, Any] | None = None):
+        dict.__init__(self, {} if values is None else values)
+
+    @staticmethod
+    def _immutable(*_args: Any, **_kwargs: Any) -> None:
+        raise TypeError("JSON objects are immutable")
+
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    clear = _immutable
+    pop = _immutable
+    popitem = _immutable
+    setdefault = _immutable
+    update = _immutable
+    __ior__ = _immutable
+
+    def copy(self) -> "FrozenJsonObject":
+        return type(self)(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "FrozenJsonObject":
+        copied = type(self)()
+        memo[id(self)] = copied
+        for key, value in self.items():
+            dict.__setitem__(copied, key, deepcopy(value, memo))
+        return copied
+
+
+def _freeze_json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if not isfinite(value):
+            raise ValueError("JSON values must contain only finite numbers")
+        return value
+    if isinstance(value, Mapping):
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("JSON object keys must be strings")
+        return FrozenJsonObject(
+            {key: _freeze_json_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json_value(item) for item in value)
+    raise ValueError("value is not JSON-compatible")
+
+
+def _freeze_json_object(value: Mapping[str, Any]) -> FrozenJsonObject:
+    frozen = _freeze_json_value(value)
+    if not isinstance(frozen, FrozenJsonObject):
+        raise ValueError("JSON object expected")
+    return frozen
 
 
 class DomainModel(BaseModel):
     model_config = ConfigDict(
+        allow_inf_nan=False,
         extra="forbid",
+        validate_default=True,
         validate_assignment=True,
         revalidate_instances="always",
     )
 
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        if update is None:
+            return super().model_copy(deep=deep)
+        values = self.model_dump(mode="python", round_trip=True)
+        values.update(update)
+        return type(self).model_validate(values)
+
 
 class FrozenDomainModel(DomainModel):
     model_config = ConfigDict(
+        allow_inf_nan=False,
         extra="forbid",
         frozen=True,
+        validate_default=True,
         validate_assignment=True,
         revalidate_instances="always",
     )
@@ -158,9 +247,14 @@ class PlannerDecision(FrozenDomainModel):
     schema_version: Literal["1"] = "1"
     action: PlannerAction
     tool_name: ToolName | None = None
-    arguments: dict[str, Any] = Field(default_factory=dict)
+    arguments: JsonObject = Field(default_factory=FrozenJsonObject)
     reason_summary: PlannerSummary
     expected_observation: PlannerSummary
+
+    @field_validator("arguments")
+    @classmethod
+    def _freeze_arguments(cls, value: Mapping[str, Any]) -> FrozenJsonObject:
+        return _freeze_json_object(value)
 
     @model_validator(mode="after")
     def _control_shape(self):
@@ -183,10 +277,15 @@ class ToolError(FrozenDomainModel):
 class ToolResult(FrozenDomainModel):
     schema_version: Literal["1"] = "1"
     status: ToolResultStatus
-    facts: dict[str, Any] = Field(default_factory=dict)
+    facts: JsonObject = Field(default_factory=FrozenJsonObject)
     evidence_refs: tuple[EvidenceRef, ...] = Field(default_factory=tuple)
-    mutations: tuple[dict[str, Any], ...] = Field(default_factory=tuple)
+    mutations: tuple[JsonObject, ...] = Field(default_factory=tuple)
     error: ToolError | None = None
+
+    @field_validator("facts", "mutations")
+    @classmethod
+    def _freeze_dynamic_values(cls, value: Any) -> Any:
+        return _freeze_json_value(value)
 
     @model_validator(mode="after")
     def _outcome_error_shape(self):
@@ -205,10 +304,15 @@ class AgentEvent(FrozenDomainModel):
     event_type: Identifier
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     summary: SummaryText
-    payload: dict[str, Any] = Field(default_factory=dict)
+    payload: JsonObject = Field(default_factory=FrozenJsonObject)
     evidence_refs: tuple[EvidenceRef, ...] = Field(default_factory=tuple)
     idempotency_key: Identifier | None = None
     redaction_status: Literal["clean", "redacted"] = "clean"
+
+    @field_validator("payload")
+    @classmethod
+    def _freeze_payload(cls, value: Mapping[str, Any]) -> FrozenJsonObject:
+        return _freeze_json_object(value)
 
     @field_validator("created_at")
     @classmethod
@@ -221,8 +325,13 @@ class Checkpoint(FrozenDomainModel):
     kind: Identifier
     reason: ReasonText
     allowed_resolutions: tuple[ResolutionText, ...] = Field(min_length=1)
-    details: dict[str, Any] = Field(default_factory=dict)
+    details: JsonObject = Field(default_factory=FrozenJsonObject)
     resolved_as: ResolutionText | None = None
+
+    @field_validator("details")
+    @classmethod
+    def _freeze_details(cls, value: Mapping[str, Any]) -> FrozenJsonObject:
+        return _freeze_json_object(value)
 
     @field_validator("allowed_resolutions")
     @classmethod

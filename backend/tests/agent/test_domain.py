@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from math import inf, nan
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,191 @@ def test_frozen_values_support_iteration_set_and_model_copy():
     budget = RunBudget()
     copied_budget = budget.model_copy(update={"max_steps": 20})
     assert copied_budget.max_steps == 20
+
+
+def test_model_copy_update_revalidates_contract_invariants():
+    budget = RunBudget()
+    with pytest.raises(ValidationError):
+        budget.model_copy(update={"max_steps": 41})
+    assert budget.model_copy(update={"max_steps": 20}).max_steps == 20
+
+    constraints = RunConstraints(
+        language="en",
+        strength="standard",
+        protected_seg_ids=[1],
+        authorized_editable_ids=[2],
+    )
+    with pytest.raises(ValidationError):
+        constraints.model_copy(update={"authorized_editable_ids": (1,)})
+    assert constraints.model_copy(update={"protected_seg_ids": (3,)}).protected_seg_ids == (3,)
+
+    decision = PlannerDecision(
+        action="finish",
+        reason_summary="Done.",
+        expected_observation="Terminal result.",
+    )
+    with pytest.raises(ValidationError):
+        decision.model_copy(update={"tool_name": "document.inspect"})
+    assert decision.model_copy(update={"reason_summary": " Finished. "}).reason_summary == "Finished."
+
+    result = ToolResult(status="partial")
+    with pytest.raises(ValidationError):
+        result.model_copy(update={"status": "failed"})
+    assert result.model_copy(update={"status": "partial"}).status == "partial"
+
+
+def test_model_copy_deep_isolates_dynamic_contract_containers():
+    event = AgentEvent(
+        run_id="run-1",
+        sequence=1,
+        step_id="step-1",
+        event_type="run.created",
+        summary="Created.",
+        payload={"nested": {"items": [1]}},
+    )
+    copied = event.model_copy(deep=True)
+    assert copied is not event
+    assert copied.payload is not event.payload
+    assert copied.payload["nested"] is not event.payload["nested"]
+    assert copied.payload["nested"]["items"] == (1,)
+
+
+@pytest.mark.parametrize("value", [nan, inf, -inf])
+def test_run_usage_rejects_nonfinite_elapsed_seconds(value):
+    with pytest.raises(ValidationError):
+        RunUsage(elapsed_seconds=value)
+
+
+@pytest.mark.parametrize("value", [nan, inf, -inf])
+def test_dynamic_json_rejects_nonfinite_numbers(value):
+    with pytest.raises(ValidationError):
+        PlannerDecision(
+            action="call_tool",
+            tool_name="document.inspect",
+            arguments={"score": value},
+            reason_summary="Inspect.",
+            expected_observation="Facts.",
+        )
+    with pytest.raises(ValidationError):
+        ToolResult(status="partial", facts={"score": value})
+    with pytest.raises(ValidationError):
+        ToolResult(status="partial", mutations=[{"score": value}])
+    with pytest.raises(ValidationError):
+        AgentEvent(
+            run_id="run-1",
+            sequence=1,
+            step_id="step-1",
+            event_type="run.created",
+            summary="Created.",
+            payload={"score": value},
+        )
+    with pytest.raises(ValidationError):
+        Checkpoint(
+            checkpoint_id="checkpoint-1",
+            kind="review",
+            reason="Review.",
+            allowed_resolutions=["approve"],
+            details={"score": value},
+        )
+
+
+class _NotJsonSerializable:
+    pass
+
+
+def test_dynamic_json_rejects_arbitrary_python_objects():
+    arbitrary = _NotJsonSerializable()
+    with pytest.raises(ValidationError):
+        PlannerDecision(
+            action="call_tool",
+            tool_name="document.inspect",
+            arguments={"bad": arbitrary},
+            reason_summary="Inspect.",
+            expected_observation="Facts.",
+        )
+    with pytest.raises(ValidationError):
+        ToolResult(status="partial", facts={"bad": arbitrary})
+    with pytest.raises(ValidationError):
+        ToolResult(status="partial", mutations=[{"bad": arbitrary}])
+    with pytest.raises(ValidationError):
+        AgentEvent(
+            run_id="run-1",
+            sequence=1,
+            step_id="step-1",
+            event_type="run.created",
+            summary="Created.",
+            payload={"bad": arbitrary},
+        )
+    with pytest.raises(ValidationError):
+        Checkpoint(
+            checkpoint_id="checkpoint-1",
+            kind="review",
+            reason="Review.",
+            allowed_resolutions=["approve"],
+            details={"bad": arbitrary},
+        )
+
+
+def test_dynamic_json_containers_are_recursively_frozen_and_alias_free():
+    source = {"nested": {"items": [1], "flags": {"ready": True}}}
+    event = AgentEvent(
+        run_id="run-1",
+        sequence=1,
+        step_id="step-1",
+        event_type="run.created",
+        summary="Created.",
+        payload=source,
+    )
+    source["nested"]["items"].append(2)
+    source["nested"]["flags"]["later"] = False
+    source["new"] = "outside"
+    assert event.payload["nested"]["items"] == (1,)
+    assert event.payload["nested"]["flags"] == {"ready": True}
+    assert "new" not in event.payload
+    assert event.payload.get("nested")["flags"].get("ready") is True
+    assert list(event.payload) == ["nested"]
+
+    with pytest.raises(TypeError):
+        event.payload["new"] = "blocked"
+    with pytest.raises(TypeError):
+        event.payload["nested"]["flags"]["ready"] = False
+    with pytest.raises(AttributeError):
+        event.payload["nested"]["items"].append(2)
+
+
+def test_dynamic_json_model_round_trips_through_json():
+    contracts = [
+        PlannerDecision(
+            action="call_tool",
+            tool_name="document.inspect",
+            arguments={"filters": ["heading", {"limit": 2}], "enabled": True},
+            reason_summary="Inspect.",
+            expected_observation="Facts.",
+        ),
+        ToolResult(
+            status="partial",
+            facts={"sections": [{"id": 1, "title": "Intro"}]},
+            mutations=[{"segment_id": 1, "changed": False}],
+        ),
+        AgentEvent(
+            run_id="run-1",
+            sequence=1,
+            step_id="step-1",
+            event_type="run.created",
+            summary="Created.",
+            payload={"sections": [{"id": 1, "title": "Intro"}]},
+        ),
+        Checkpoint(
+            checkpoint_id="checkpoint-1",
+            kind="review",
+            reason="Review.",
+            allowed_resolutions=["approve"],
+            details={"section_ids": [1], "required": True},
+        ),
+    ]
+    for contract in contracts:
+        restored = type(contract).model_validate_json(contract.model_dump_json())
+        assert restored == contract
 
 
 @pytest.mark.parametrize(
