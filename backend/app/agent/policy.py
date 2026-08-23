@@ -134,7 +134,12 @@ def provider_call_allowed(
     """
     if type(reserved_calls) is not int or reserved_calls < 0:
         return False
-    if run.cancel_requested or run.pause_requested or run.status in _TERMINAL_STATES | {"paused"}:
+    if (
+        run.status != "executing"
+        or run.open_checkpoint is not None
+        or run.cancel_requested
+        or run.pause_requested
+    ):
         return False
     return run.usage.provider_calls + reserved_calls + 1 <= run.budget.max_provider_calls
 
@@ -214,10 +219,22 @@ class AgentPolicy:
             return _result("invalid_arguments")
 
         cost = 0
+        ids: tuple[int, ...] | None = None
+        count: int | None = None
         if tool_name in _SEGMENT_TOOLS:
+            # Parse every tool-specific argument before consulting scope. This
+            # keeps malformed authority-bearing requests at invalid_arguments.
             ids = _requested_segment_ids(decision)
             if ids is None:
                 return _result("invalid_arguments")
+            if tool_name in _CANDIDATE_TOOLS:
+                count = _candidate_count(
+                    decision,
+                    required=tool_name == "rewrite.generate_candidates",
+                    default=self._candidate_count,
+                )
+                if count is None or count != self._candidate_count:
+                    return _result("invalid_arguments")
             requested = set(ids)
             protected = set(run.constraints.protected_seg_ids)
             # The protected check intentionally precedes frozen-scope checking.
@@ -229,14 +246,7 @@ class AgentPolicy:
             if len(ids) > self._batch_size:
                 return _result("batch_limit_exceeded")
 
-            if tool_name in _CANDIDATE_TOOLS:
-                count = _candidate_count(
-                    decision,
-                    required=tool_name == "rewrite.generate_candidates",
-                    default=self._candidate_count,
-                )
-                if count is None or count > self._candidate_count:
-                    return _result("invalid_arguments")
+            if tool_name in _CANDIDATE_TOOLS and count is not None:
                 cost = len(ids) * count
 
         if usage.provider_calls + cost > budget.max_provider_calls:

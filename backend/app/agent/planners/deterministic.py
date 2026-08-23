@@ -59,6 +59,9 @@ def _fact_ids(fact: Mapping[str, Any] | None, keys: tuple[str, ...]) -> tuple[in
 
 
 _CLASSIFICATION_FIELDS = ("hard_failure_ids", "retryable_ids", "review_ids", "passed_ids")
+_CLASSIFICATION_ALIASES = frozenset(
+    {"unresolved_review_ids", "failed_ids", "failure_ids", "retry_ids", "pass_ids"}
+)
 
 
 def _canonical_ids(
@@ -79,6 +82,8 @@ def _classification_evidence(
 ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None:
     scope = _canonical_ids(fact, scope_key, scope_aliases)
     if fact is None or scope is None:
+        return None
+    if any(alias in fact for alias in _CLASSIFICATION_ALIASES):
         return None
 
     values: dict[str, tuple[int, ...]] = {}
@@ -272,9 +277,19 @@ class DeterministicPlanner:
         if classifications is None:
             return _human("Quality evidence is incomplete and needs human review.")
         hard, retryable, review, passed_values = classifications
+        if hard or review:
+            return _human("The original quality evidence requires a human checkpoint.")
         if _RETRY in facts:
+            retry = _fact(facts, _RETRY)
+            retried_ids = _canonical_ids(retry, "retried_ids", ("retry_ids", "segment_ids"))
             retry_classes = _retry_classifications(run, facts)
-            if retry_classes is None:
+            expected_retry_ids = tuple(
+                segment_id
+                for segment_id in run.constraints.authorized_editable_ids
+                if segment_id in set(retryable)
+                and segment_id not in set(run.constraints.protected_seg_ids)
+            )
+            if retry_classes is None or retried_ids is None or retried_ids != expected_retry_ids:
                 return _human("Retry evidence is incomplete and needs human review.")
             retry_hard, retry_retryable, retry_review, _retry_passed = retry_classes
             if retry_hard or retry_retryable or retry_review:
@@ -285,11 +300,6 @@ class DeterministicPlanner:
                 reason="The bounded retry has a complete passing outcome.",
                 observation="A final bounded review checkpoint can be presented.",
             )
-        if hard:
-            return _human("Integrity failures require a human checkpoint.")
-        if review:
-            return _human("Unresolved quality review requires a human checkpoint.")
-
         passed = set(passed_values)
         hard_ids = set(hard)
         review_ids = set(review)

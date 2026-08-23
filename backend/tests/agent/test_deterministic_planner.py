@@ -412,6 +412,67 @@ async def test_retry_fact_nonpassing_classifications_require_human(run_snapshot,
     assert result.action == "request_human"
 
 
+async def _retry_case(run_snapshot, *, quality, retried, retry_quality):
+    facts = {
+        "quality.evaluate": quality,
+        "rewrite.retry_segments": {"retried_ids": retried, **retry_quality},
+    }
+    return await DeterministicPlanner().propose(
+        PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
+    )
+
+
+@pytest.mark.asyncio
+async def test_retry_scope_must_equal_original_retryable_scope(run_snapshot):
+    run = run_snapshot.model_copy(
+        update={
+            "constraints": run_snapshot.constraints.model_copy(
+                update={"authorized_editable_ids": (1, 3), "protected_seg_ids": ()}
+            )
+        }
+    )
+    retry_quality = {
+        "hard_failure_ids": [], "retryable_ids": [], "review_ids": [], "passed_ids": [1]
+    }
+    result = await _retry_case(
+        run,
+        quality=_quality(retryable_ids=[1, 3], passed_ids=[], evaluated_ids=[1, 3]),
+        retried=[1],
+        retry_quality=retry_quality,
+    )
+    assert result.action == "request_human"
+    result = await _retry_case(
+        run,
+        quality=_quality(retryable_ids=[1], passed_ids=[], evaluated_ids=[1]),
+        retried=[3],
+        retry_quality={**retry_quality, "passed_ids": [3]},
+    )
+    assert result.action == "request_human"
+
+
+@pytest.mark.asyncio
+async def test_original_hard_failure_blocks_retry_pass_from_finishing(run_snapshot):
+    result = await _retry_case(
+        run_snapshot,
+        quality=_quality(hard_failure_ids=[1], passed_ids=[], evaluated_ids=[1]),
+        retried=[1],
+        retry_quality={
+            "hard_failure_ids": [], "retryable_ids": [], "review_ids": [], "passed_ids": [1]
+        },
+    )
+    assert result.action == "request_human"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["unresolved_review_ids", "failed_ids", "retry_ids", "pass_ids"])
+async def test_quality_classification_aliases_fail_closed(run_snapshot, alias):
+    quality = _quality(**{alias: [1]})
+    result = await DeterministicPlanner().propose(
+        PlannerContext(run=run_snapshot, facts={"quality.evaluate": quality}, recent_events=[])
+    )
+    assert result.action == "request_human"
+
+
 @pytest.mark.asyncio
 async def test_deterministic_planner_is_deterministic_and_does_not_mutate_context(run_snapshot):
     facts = {"document.inspect": {"editable_ids": [1]}}

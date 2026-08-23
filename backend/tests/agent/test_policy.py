@@ -2,7 +2,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from app.agent.domain import PlannerDecision, RunUsage
+from app.agent.domain import Checkpoint, PlannerDecision, RunUsage
 from app.agent.policy import AgentPolicy, PolicyContext, provider_call_allowed
 
 
@@ -80,6 +80,15 @@ def test_policy_segment_scope_denials_have_exact_codes(run_snapshot):
     )
     assert protected.code == "protected_scope"
     assert unauthorized.code == "unauthorized_scope"
+
+
+def test_policy_argument_validation_precedes_scope_denials(run_snapshot):
+    result = AgentPolicy().evaluate(
+        run_snapshot,
+        decision("rewrite.generate_candidates", {"segment_ids": [2], "candidate_count": 4}),
+        PolicyContext(),
+    )
+    assert result.code == "invalid_arguments"
 
 
 def test_policy_checks_protected_before_unauthorized(run_snapshot):
@@ -200,12 +209,50 @@ def test_policy_freezes_explicit_candidate_count_to_configured_limit(run_snapsho
     assert result.provider_call_cost == 0
 
 
+@pytest.mark.parametrize("tool", ["rewrite.generate_candidates", "rewrite.retry_segments"])
+def test_policy_requires_exactly_configured_candidate_count(run_snapshot, tool):
+    result = AgentPolicy(candidate_count=3).evaluate(
+        run_snapshot,
+        decision(tool, {"segment_ids": [1], "candidate_count": 1}),
+        PolicyContext(),
+    )
+    assert result.code == "invalid_arguments"
+
+
+def test_policy_configured_three_costs_three_provider_calls(run_snapshot):
+    result = AgentPolicy(candidate_count=3).evaluate(
+        run_snapshot,
+        decision("rewrite.generate_candidates", {"segment_ids": [1], "candidate_count": 3}),
+        PolicyContext(),
+    )
+    assert result.allowed is True
+    assert result.provider_call_cost == 3
+
+
 def test_provider_call_allowed_is_a_pure_single_call_gate(run_snapshot):
-    assert provider_call_allowed(run_snapshot.model_copy(update={"usage": RunUsage(provider_calls=2)}))
-    assert not provider_call_allowed(run_snapshot.model_copy(update={"usage": RunUsage(provider_calls=3)}))
-    assert not provider_call_allowed(run_snapshot.model_copy(update={"usage": RunUsage(provider_calls=4)}))
-    assert provider_call_allowed(run_snapshot, reserved_calls=2)
-    assert not provider_call_allowed(run_snapshot, reserved_calls=3)
+    executing = run_snapshot.model_copy(update={"status": "executing"})
+    assert provider_call_allowed(executing.model_copy(update={"usage": RunUsage(provider_calls=2)}))
+    assert not provider_call_allowed(executing.model_copy(update={"usage": RunUsage(provider_calls=3)}))
+    assert not provider_call_allowed(executing.model_copy(update={"usage": RunUsage(provider_calls=4)}))
+    assert provider_call_allowed(executing, reserved_calls=2)
+    assert not provider_call_allowed(executing, reserved_calls=3)
+
+
+@pytest.mark.parametrize(
+    "status", ["queued", "planning", "awaiting_human", "paused", "completed", "failed"]
+)
+def test_provider_call_allowed_requires_executing_status(run_snapshot, status):
+    assert provider_call_allowed(run_snapshot.model_copy(update={"status": status})) is False
+
+
+def test_provider_call_allowed_rejects_checkpoint_pause_and_cancel(run_snapshot):
+    checkpoint = Checkpoint(
+        checkpoint_id="cp-1", kind="review", reason="Review.", allowed_resolutions=["approve"]
+    )
+    executing = run_snapshot.model_copy(update={"status": "executing"})
+    assert not provider_call_allowed(executing.model_copy(update={"open_checkpoint": checkpoint}))
+    assert not provider_call_allowed(executing.model_copy(update={"pause_requested": True}))
+    assert not provider_call_allowed(executing.model_copy(update={"cancel_requested": True}))
 
 
 def test_policy_control_actions_are_allowed_and_empty_cost(run_snapshot):
