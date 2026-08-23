@@ -51,7 +51,7 @@ def test_approved_skeleton_created_plan_approved_tool_complete():
     )
 
     assert state.status == "planning"
-    assert state.plan_revision == 7
+    assert state.plan_revision == 1
     assert state.usage.planner_calls == 1
     assert state.usage.steps == 1
     assert state.usage.provider_calls == 2
@@ -197,12 +197,12 @@ def test_event_timestamp_is_used_and_step_id_advances():
 
 def test_plan_revision_uses_safe_fact_or_increments_once():
     state = reduce_event(snapshot(), event("run.created", 1))
-    state = reduce_event(state, event("plan.proposed", 2))
+    state = reduce_event(state, event("plan.proposed", 2, payload={"plan_revision": 7}))
     assert state.plan_revision == 1
-    state = reduce_event(state, event("plan.proposed", 3, payload={"plan_revision": -9}))
+    state = reduce_event(state, event("plan.proposed", 3, payload={"plan_revision": 999999999}))
     assert state.plan_revision == 2
-    state = reduce_event(state, event("plan.proposed", 4, payload={"plan_revision": 10}))
-    assert state.plan_revision == 10
+    state = reduce_event(state, event("plan.proposed", 4, payload={"plan_revision": -9}))
+    assert state.plan_revision == 3
 
 
 def test_policy_rejection_only_counts_explicit_replan_facts():
@@ -211,10 +211,10 @@ def test_policy_rejection_only_counts_explicit_replan_facts():
     assert state.usage.replans == 0
     state = reduce_event(state, event("policy.rejected", 3, payload={"replan": True}))
     assert state.usage.replans == 1
-    state = reduce_event(state, event("policy.rejected", 4, payload={"replans": 2}))
-    assert state.usage.replans == 3
-    state = reduce_event(state, event("policy.rejected", 5, payload={"replans": -100}))
-    assert state.usage.replans == 3
+    state = reduce_event(state, event("policy.rejected", 4, payload={"replans": 999999999}))
+    assert state.usage.replans == 1
+    state = reduce_event(state, event("policy.rejected", 5, payload={"replan": 999999999}))
+    assert state.usage.replans == 1
 
 
 @pytest.mark.parametrize("event_type", ["tool.completed", "tool.failed"])
@@ -282,7 +282,7 @@ def test_checkpoint_resolution_validates_checkpoint_and_resolution():
     assert state.open_checkpoint is not None
 
 
-def test_checkpoint_resolution_rejects_arbitrary_resolution_even_if_allowed_by_payload():
+def test_checkpoint_resolution_accepts_custom_resolution_declared_by_open_checkpoint():
     state = reduce_event(snapshot(), event("run.created", 1))
     state = reduce_event(
         state,
@@ -297,15 +297,16 @@ def test_checkpoint_resolution_rejects_arbitrary_resolution_even_if_allowed_by_p
             },
         ),
     )
-    with pytest.raises(InvalidTransition):
-        reduce_event(
-            state,
-            event(
-                "checkpoint.resolved",
-                3,
-                payload={"checkpoint_id": "cp-1", "resolution": "arbitrary_resolution"},
-            ),
+    state = reduce_event(
+        state,
+        event(
+            "checkpoint.resolved",
+            3,
+            payload={"checkpoint_id": "cp-1", "resolution": "arbitrary_resolution"},
         )
+    )
+    assert state.status == "planning"
+    assert state.open_checkpoint is None
 
 
 def test_nonfinal_checkpoint_resolution_returns_to_planning_and_clears_checkpoint():
@@ -348,7 +349,9 @@ def test_pause_cancel_and_terminal_reason_facts_are_bounded_and_safe():
     assert state.pause_requested is False
     state = reduce_event(state, event("run.cancel_requested", 5))
     assert state.cancel_requested is True
-    state = reduce_event(state, event("run.cancelled", 6, payload={"reason": "Cancelled safely."}))
+    state = reduce_event(state, event("run.cancel_requested", 6))
+    assert state.cancel_requested is True
+    state = reduce_event(state, event("run.cancelled", 7, payload={"reason": "Cancelled safely."}))
     assert state.status == "cancelled"
     assert state.cancel_requested is False
     assert state.terminal_reason == "Cancelled safely."
@@ -361,3 +364,10 @@ def test_terminal_reason_ignores_unbounded_or_non_string_payload_facts():
         event("run.completed", 2, payload={"reason": "x" * 501}, summary="Completed."),
     )
     assert state.terminal_reason == "Completed."
+
+
+def test_pause_request_is_idempotently_true():
+    state = reduce_event(snapshot(), event("run.created", 1))
+    state = reduce_event(state, event("run.pause_requested", 2))
+    state = reduce_event(state, event("run.pause_requested", 3))
+    assert state.pause_requested is True

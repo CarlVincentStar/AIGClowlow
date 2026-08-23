@@ -33,15 +33,6 @@ ALLOWED_FROM: dict[str, set[str]] = {
 }
 
 _TERMINAL = {"completed", "completed_with_errors", "cancelled", "failed"}
-CHECKPOINT_RESOLUTIONS = frozenset(
-    {
-        "keep_original",
-        "retry_selected_within_budget",
-        "continue_without_failed_segments",
-        "end_run_for_manual_review",
-        "enter_manual_review",
-    }
-)
 
 
 def _invalid() -> InvalidTransition:
@@ -118,18 +109,14 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
     elif event_type == "plan.proposed":
         result.status = "planning"
         result.usage.planner_calls += 1
-        revision = _nonnegative_int(_fact(payload, "plan_revision"))
-        result.plan_revision = revision if revision is not None and revision > result.plan_revision else result.plan_revision + 1
+        result.plan_revision += 1
     elif event_type == "policy.approved":
         result.status = "executing"
     elif event_type == "policy.rejected":
         result.status = "planning"
         replan = _fact(payload, "replan")
-        replans = _nonnegative_int(_fact(payload, "replans"))
         if replan is True:
             result.usage.replans += 1
-        elif replans is not None:
-            result.usage.replans += replans
     elif event_type == "tool.started":
         result.status = "executing"
     elif event_type in {"tool.completed", "tool.failed"}:
@@ -154,7 +141,6 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         if (
             not isinstance(resolution, str)
             or resolution not in checkpoint.allowed_resolutions
-            or resolution not in CHECKPOINT_RESOLUTIONS
         ):
             raise _invalid()
         if checkpoint.kind == "final_review" and resolution == "enter_manual_review":
@@ -167,7 +153,7 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
             result.status = "planning"
         result.open_checkpoint = None
     elif event_type == "run.pause_requested":
-        result.pause_requested = not result.pause_requested
+        result.pause_requested = True
     elif event_type == "run.paused":
         result.status = "paused"
         result.pause_requested = False
@@ -175,7 +161,7 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         result.status = "planning"
         result.pause_requested = False
     elif event_type == "run.cancel_requested":
-        result.cancel_requested = not result.cancel_requested
+        result.cancel_requested = True
     elif event_type == "run.cancelled":
         result.status = "cancelled"
         result.cancel_requested = False

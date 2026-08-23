@@ -1,4 +1,5 @@
 import json
+from math import inf, nan
 
 from app.agent.domain import FrozenJsonList, FrozenJsonObject
 from app.agent.redaction import redact_event_payload
@@ -92,3 +93,29 @@ def test_redaction_never_mutates_input():
     assert payload == original
     assert payload["nested"]["token"] == "secret"
     assert len(payload["items"][0]) == 501
+
+
+class DangerousString:
+    def __str__(self):
+        raise AssertionError("secret object stringification must not be called")
+
+
+def test_nonfinite_and_unsupported_values_are_safely_redacted_without_stringifying():
+    redacted, status = redact_event_payload(
+        {"nan": nan, "positive_inf": inf, "negative_inf": -inf, "object": DangerousString()}
+    )
+    assert status == "redacted"
+    assert redacted == {
+        "nan": "[REDACTED]",
+        "positive_inf": "[REDACTED]",
+        "negative_inf": "[REDACTED]",
+        "object": "[REDACTED]",
+    }
+    json.dumps(redacted, allow_nan=False)
+
+
+def test_non_string_keys_are_safe_deterministic_and_marked_redacted():
+    redacted, status = redact_event_payload({1: "one", "1": "string-one", 2: "two"})
+    assert status == "redacted"
+    assert redacted == {"<int>": "one", "1": "string-one", "<int>#2": "two"}
+    json.dumps(redacted, allow_nan=False)

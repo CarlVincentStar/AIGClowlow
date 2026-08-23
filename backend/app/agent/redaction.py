@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from math import isfinite
 from typing import Any, Literal
 
 
@@ -67,16 +68,33 @@ def _sanitize(value: Any, *, sensitive: bool = False) -> tuple[Any, bool]:
         if len(value) > 500:
             return value[:500], True
         return value, False
-    if value is None or isinstance(value, (bool, int, float)):
+    if value is None or isinstance(value, (bool, int)):
         return value, False
+    if isinstance(value, float):
+        if isfinite(value):
+            return value, False
+        return "[REDACTED]", True
     if isinstance(value, Mapping):
         result: dict[Any, Any] = {}
         redacted = False
         for key, item in value.items():
-            output_key = key if isinstance(key, str) else str(key)
+            if isinstance(key, str):
+                output_key = key
+                key_changed = False
+            else:
+                output_key = f"<{type(key).__name__}>"
+                key_changed = True
+            if output_key in result:
+                base_key = output_key
+                suffix = 2
+                output_key = f"{base_key}#{suffix}"
+                while output_key in result:
+                    suffix += 1
+                    output_key = f"{base_key}#{suffix}"
+                key_changed = True
             sanitized, changed = _sanitize(item, sensitive=_sensitive_key(key))
             result[output_key] = sanitized
-            redacted = redacted or changed
+            redacted = redacted or key_changed or changed
         return result, redacted
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         result = []
@@ -86,7 +104,7 @@ def _sanitize(value: Any, *, sensitive: bool = False) -> tuple[Any, bool]:
             result.append(sanitized)
             redacted = redacted or changed
         return result, redacted
-    return str(value), False
+    return "[REDACTED]", True
 
 
 def redact_event_payload(
