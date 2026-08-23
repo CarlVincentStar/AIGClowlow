@@ -1,12 +1,13 @@
 import json
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.agent.artifacts import AgentArtifactStore, ArtifactError, UnsafeArtifactPath
+from app.agent.artifacts import AgentArtifactStore, ArtifactError, CorruptArtifact, UnsafeArtifactPath
 from app.models.document import Document, Segment
-from app.services.style_controls import build_style_prompt
+from app.services.style_controls import DENSITY_GUIDANCE, STYLE_GUIDANCE, build_style_prompt
 
 
 def test_artifact_store_imports():
@@ -35,6 +36,51 @@ def test_snapshot_round_trip_is_private_and_preserves_source(tmp_path):
     assert os.stat(store.document_dir("doc-1") / "document.json").st_mode & 0o777 == 0o600
     metadata = json.loads((store.document_dir("doc-1") / "metadata.json").read_text())
     assert set(metadata) == {"doc_id", "updated_at"}
+    manifest = json.loads((store.document_dir("doc-1") / "current.json").read_text())
+    generation = store.document_dir("doc-1") / "generations" / manifest["generation"]
+    assert generation.is_dir()
+    assert os.stat(store.document_dir("doc-1") / "current.json").st_mode & 0o777 == 0o600
+    assert os.stat(generation / "document.json").st_mode & 0o777 == 0o600
+
+
+def _current_generation_dir(store, doc_id="doc-1"):
+    directory = store.document_dir(doc_id)
+    manifest = json.loads((directory / "current.json").read_text())
+    return directory / "generations" / manifest["generation"]
+
+
+def test_manifest_is_canonical_and_corrupt_manifest_fails_closed(tmp_path):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+    top_level = store.document_dir("doc-1") / "document.json"
+    top_level.write_text("not canonical")
+    assert store.load("doc-1")[0].doc_id == "doc-1"
+
+    (store.document_dir("doc-1") / "current.json").write_text("not json")
+    with pytest.raises(CorruptArtifact):
+        store.load("doc-1")
+
+
+def test_configured_root_symlink_is_rejected_before_resolution(tmp_path):
+    target = tmp_path / "real-artifacts"
+    target.mkdir()
+    configured = tmp_path / "artifacts"
+    configured.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(UnsafeArtifactPath):
+        AgentArtifactStore(configured)
+
+
+def test_ordinary_ancestor_symlink_is_allowed(tmp_path):
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    parent_alias = tmp_path / "parent-alias"
+    parent_alias.symlink_to(real_parent, target_is_directory=True)
+    store = AgentArtifactStore(parent_alias / "artifacts")
+
+    store.save(_document())
+
+    assert store.load("doc-1")[0].doc_id == "doc-1"
 
 
 def test_snapshot_update_without_source_keeps_existing_source(tmp_path):
@@ -55,7 +101,7 @@ def test_atomic_write_failure_cleans_temp_and_keeps_previous_snapshot(tmp_path, 
     store.save(_document())
     original_replace = os.replace
 
-    def fail_replace(source, target):
+    def fail_replace(source, target, **kwargs):
         raise OSError("injected replace failure")
 
     monkeypatch.setattr(os, "replace", fail_replace)
@@ -70,10 +116,129 @@ def test_atomic_write_failure_cleans_temp_and_keeps_previous_snapshot(tmp_path, 
     assert not list(store.document_dir("doc-1").glob("*.tmp"))
 
 
+def test_manifest_publish_keyboard_interrupt_keeps_last_good_generation(tmp_path, monkeypatch):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+    original_replace = os.replace
+
+    def crash_before_manifest(source, target, **kwargs):
+        if target == "current.json":
+            raise KeyboardInterrupt()
+        return original_replace(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "replace", crash_before_manifest)
+    updated = _document()
+    updated.segments[0].text = "new"
+    with pytest.raises(KeyboardInterrupt):
+        store.save(updated, source_bytes=b"new")
+    monkeypatch.setattr(os, "replace", original_replace)
+
+    restored, source = store.load("doc-1")
+    assert restored.segments[0].text == "正文 😀"
+    assert source == b"old"
+    assert not list(store.document_dir("doc-1").glob(".generation-*.tmp"))
+
+
+def test_manifest_publish_then_crash_keeps_complete_new_generation(tmp_path, monkeypatch):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+    original_replace = os.replace
+
+    def crash_after_manifest(source, target, **kwargs):
+        result = original_replace(source, target, **kwargs)
+        if target == "current.json":
+            raise KeyboardInterrupt()
+        return result
+
+    monkeypatch.setattr(os, "replace", crash_after_manifest)
+    updated = _document()
+    updated.segments[0].text = "new"
+    with pytest.raises(KeyboardInterrupt):
+        store.save(updated, source_bytes=b"new")
+    monkeypatch.setattr(os, "replace", original_replace)
+
+    restored, source = store.load("doc-1")
+    assert restored.segments[0].text == "new"
+    assert source == b"new"
+
+
+def test_staging_failure_cleans_every_owned_temp(tmp_path, monkeypatch):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+    original_stage = store._stage_file
+    calls = 0
+
+    def fail_second_stage(directory_fd, payload):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("stage failed")
+        return original_stage(directory_fd, payload)
+
+    monkeypatch.setattr(store, "_stage_file", fail_second_stage)
+    with pytest.raises(OSError):
+        store.save(_document(), source_bytes=b"new")
+    directory = store.document_dir("doc-1")
+    assert not list(directory.glob(".artifact-*.tmp"))
+    assert not list(directory.glob(".generation-*.tmp"))
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_every_generation_replace_failure_rolls_back_existing_bundle(tmp_path, monkeypatch, fail_at):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+    original_replace = os.replace
+    calls = 0
+
+    def fail_at_stage(source, target, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise OSError("injected generation failure")
+        return original_replace(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_at_stage)
+    updated = _document()
+    updated.segments[0].text = "new"
+    with pytest.raises(OSError):
+        store.save(updated, source_bytes=b"new")
+    monkeypatch.setattr(os, "replace", original_replace)
+
+    restored, source = store.load("doc-1")
+    assert restored.segments[0].text == "正文 😀"
+    assert source == b"old"
+    assert not list(store.document_dir("doc-1").glob(".*.tmp"))
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_every_first_generation_replace_failure_removes_partial_bundle(tmp_path, monkeypatch, fail_at):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    original_replace = os.replace
+    calls = 0
+
+    def fail_at_stage(source, target, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise OSError("injected generation failure")
+        return original_replace(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_at_stage)
+    with pytest.raises(OSError):
+        store.save(_document(), source_bytes=b"new")
+    monkeypatch.setattr(os, "replace", original_replace)
+
+    directory = store.document_dir("doc-1")
+    assert not (directory / "document.json").exists()
+    assert not (directory / "source.docx").exists()
+    assert not (directory / "metadata.json").exists()
+    assert not list(directory.glob(".*.tmp"))
+
+
 def test_load_rejects_corrupt_or_symlinked_required_files(tmp_path):
     store = AgentArtifactStore(tmp_path / "artifacts")
     store.save(_document())
-    document_path = store.document_dir("doc-1") / "document.json"
+    document_path = _current_generation_dir(store) / "document.json"
     document_path.write_text("not-json")
     with pytest.raises(ArtifactError):
         store.load("doc-1")
@@ -88,16 +253,17 @@ def test_load_rejects_corrupt_or_symlinked_required_files(tmp_path):
 
 def test_run_controls_reject_unsafe_ids_and_symlinks(tmp_path):
     store = AgentArtifactStore(tmp_path / "artifacts")
+    valid_prompt = build_style_prompt("academic_natural", "balanced", None)
     with pytest.raises(UnsafeArtifactPath):
-        store.save_run_controls("doc-1", "../run", {"style_prompt": "ok"})
-    store.save_run_controls("doc-1", "run-1", {"style_prompt": "ok"})
+        store.save_run_controls("doc-1", "../run", {"style_prompt": valid_prompt})
+    store.save_run_controls("doc-1", "run-1", {"style_prompt": valid_prompt})
     run_path = store.document_dir("doc-1") / "runs" / "run-1.json"
     outside = tmp_path / "outside.json"
     outside.write_text("{}")
     run_path.unlink()
     run_path.symlink_to(outside)
     with pytest.raises(UnsafeArtifactPath):
-        store.save_run_controls("doc-1", "run-1", {"style_prompt": "no"})
+        store.save_run_controls("doc-1", "run-1", {"style_prompt": valid_prompt})
 
 
 @pytest.mark.parametrize("doc_id", ["../outside", "/tmp/x", r"a\\b", ".", "", "x" * 129, "é"])
@@ -133,6 +299,9 @@ def test_controls_store_only_distilled_prompt_and_rejects_forbidden_keys(tmp_pat
         with pytest.raises(ArtifactError):
             store.save_run_controls("doc-1", "run-2", {key: "secret"})
 
+    with pytest.raises(ArtifactError):
+        store.save_run_controls("doc-1", "run-2", {"style_prompt": "ok"})
+
 
 def test_delete_is_idempotent_and_deletes_directory(tmp_path):
     store = AgentArtifactStore(tmp_path / "artifacts")
@@ -142,22 +311,164 @@ def test_delete_is_idempotent_and_deletes_directory(tmp_path):
     assert store.delete("doc-1") is False
 
 
-def test_delete_expired_is_sorted_and_preserves_active_and_bad_metadata(tmp_path):
+def test_delete_expired_deletes_inactive_corrupt_metadata_and_stale_temps(tmp_path):
     store = AgentArtifactStore(tmp_path / "artifacts")
     cutoff = datetime(2026, 1, 2, tzinfo=timezone.utc)
-    for doc_id in ("doc-b", "doc-a", "doc-active", "doc-bad"):
+    for doc_id in ("doc-b", "doc-a", "doc-active", "doc-bad", "doc-missing"):
         store.save(_document(doc_id))
-        metadata = store.document_dir(doc_id) / "metadata.json"
+        metadata = _current_generation_dir(store, doc_id) / "metadata.json"
         if doc_id == "doc-bad":
             metadata.write_text("not json")
+        elif doc_id == "doc-missing":
+            metadata.unlink()
         else:
             metadata.write_text(json.dumps({"doc_id": doc_id, "updated_at": (cutoff - timedelta(days=1)).isoformat()}))
+        (_current_generation_dir(store, doc_id) / ".document.json.stale.tmp").write_text("stale")
 
-    assert store.delete_expired(cutoff, {"doc-active"}) == ["doc-a", "doc-b"]
+    assert store.delete_expired(cutoff, {"doc-active"}) == ["doc-a", "doc-b", "doc-bad", "doc-missing"]
     assert store.document_dir("doc-active").exists()
-    assert store.document_dir("doc-bad").exists()
+
+
+def test_save_rejects_mutated_invalid_document_and_unknown_nested_json(tmp_path):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    document = _document()
+    object.__setattr__(document.segments[0], "seg_id", "invalid")
+    with pytest.raises(ArtifactError):
+        store.save(document)
+
+    store.save(_document())
+    generation = _current_generation_dir(store)
+    payload = json.loads((generation / "document.json").read_text())
+    payload.pop("segments")
+    (generation / "document.json").write_text(json.dumps(payload))
+    with pytest.raises(ArtifactError):
+        store.load("doc-1")
+
+    payload["segments"] = None
+    (generation / "document.json").write_text(json.dumps(payload))
+    with pytest.raises(CorruptArtifact):
+        store.load("doc-1")
+
+    payload["segments"] = []
+    payload["unknown"] = True
+    (generation / "document.json").write_text(json.dumps(payload))
+    with pytest.raises(CorruptArtifact):
+        store.load("doc-1")
+
+    payload.pop("unknown")
+    payload["segments"] = [{"unknown_nested": True}]
+    (generation / "document.json").write_text(json.dumps(payload))
+    with pytest.raises(ArtifactError):
+        store.load("doc-1")
 
 
 def test_delete_expired_requires_aware_cutoff(tmp_path):
     with pytest.raises(ValueError):
         AgentArtifactStore(tmp_path / "artifacts").delete_expired(datetime.now(), set())
+
+
+def test_save_and_delete_are_serialized_per_document(tmp_path):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+    entered = threading.Event()
+    release = threading.Event()
+    original_stage = store._stage_file
+
+    def gated_stage(directory_fd, payload):
+        entered.set()
+        assert release.wait(timeout=5)
+        return original_stage(directory_fd, payload)
+
+    store._stage_file = gated_stage
+    save_thread = threading.Thread(target=lambda: store.save(_document(), source_bytes=b"new"))
+    save_thread.start()
+    assert entered.wait(timeout=5)
+    delete_done = threading.Event()
+    delete_thread = threading.Thread(target=lambda: (store.delete("doc-1"), delete_done.set()))
+    delete_thread.start()
+    assert not delete_done.wait(timeout=0.1)
+    release.set()
+    save_thread.join(timeout=5)
+    delete_thread.join(timeout=5)
+    assert not save_thread.is_alive()
+    assert not delete_thread.is_alive()
+    assert not store.document_dir("doc-1").exists()
+
+
+def test_delete_expired_rechecks_active_ids_before_delete(tmp_path):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document())
+    cutoff = datetime.now(timezone.utc) + timedelta(seconds=1)
+    active: set[str] = set()
+    entered = threading.Event()
+    release = threading.Event()
+    original_delete = store._delete_locked
+
+    def gated_delete(doc_id, active_doc_ids=None, is_active=None):
+        entered.set()
+        assert release.wait(timeout=5)
+        return original_delete(doc_id, active_doc_ids, is_active)
+
+    store._delete_locked = gated_delete
+    result: list[str] = []
+    worker = threading.Thread(target=lambda: result.extend(store.delete_expired(cutoff, active)))
+    worker.start()
+    assert entered.wait(timeout=5)
+    active.add("doc-1")
+    release.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert result == []
+    assert store.document_dir("doc-1").exists()
+
+
+def test_delete_expired_rechecks_lifecycle_callback(tmp_path):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document())
+    active = False
+
+    assert store.delete_expired(
+        datetime.now(timezone.utc) + timedelta(seconds=1),
+        set(),
+        is_active=lambda doc_id: active,
+    ) == ["doc-1"]
+
+    store.save(_document())
+    active = True
+    assert store.delete_expired(
+        datetime.now(timezone.utc) + timedelta(seconds=1),
+        set(),
+        is_active=lambda doc_id: active,
+    ) == []
+    assert store.document_dir("doc-1").exists()
+
+
+@pytest.mark.parametrize("style_profile", list(STYLE_GUIDANCE))
+@pytest.mark.parametrize("change_density", list(DENSITY_GUIDANCE))
+def test_all_canonical_style_prompts_round_trip(tmp_path, style_profile, change_density):
+    store = AgentArtifactStore(tmp_path / f"artifacts-{style_profile}-{change_density}")
+    prompt = build_style_prompt(style_profile, change_density, None)
+    store.save_run_controls("doc-1", "run-1", {"style_prompt": prompt})
+    assert store.load_run_controls("doc-1", "run-1") == {"style_prompt": prompt}
+
+
+@pytest.mark.parametrize("sample", ["！？", "!!!???"])
+def test_custom_style_prompt_fallback_round_trips(tmp_path, sample):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    prompt = build_style_prompt("custom", "balanced", sample)
+    assert "句子特征不足" in prompt
+    store.save_run_controls("doc-1", "run-1", {"style_prompt": prompt})
+    assert store.load_run_controls("doc-1", "run-1")["style_prompt"] == prompt
+
+
+def test_document_lifecycle_serializes_callbacks(tmp_path):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    with store.document_lifecycle("doc-1"):
+        store.save(_document())
+    assert store.load("doc-1")[0].doc_id == "doc-1"
+
+
+def test_unsupported_platform_capability_is_stable(tmp_path, monkeypatch):
+    monkeypatch.setattr(AgentArtifactStore, "_check_platform_capabilities", staticmethod(lambda: (_ for _ in ()).throw(ArtifactError("requires POSIX dir_fd support"))))
+    with pytest.raises(ArtifactError, match="POSIX dir_fd"):
+        AgentArtifactStore(tmp_path / "artifacts")

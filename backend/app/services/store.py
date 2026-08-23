@@ -12,6 +12,15 @@ TASKS: dict[str, dict] = {}
 DOCUMENT_SOURCES: dict[str, bytes] = {}
 _DOCUMENT_DELETE_HOOKS: list[Callable[[str], None]] = []
 
+
+class DocumentDeleteHookError(Exception):
+    """Bounded failure raised after all document deletion hooks were attempted."""
+
+    def __init__(self, error_count: int, error_types: tuple[str, ...]):
+        self.error_count = error_count
+        self.error_types = error_types
+        super().__init__(f"document deletion hooks failed ({error_count} hook(s))")
+
 # Task lifecycle: a task is "active" until it reaches a terminal status.
 ACTIVE_TASK_STATUSES = frozenset({"queued", "processing"})
 TERMINAL_TASK_STATUSES = frozenset({"completed", "completed_with_errors", "failed"})
@@ -60,14 +69,31 @@ def delete_task(task_id: str) -> bool:
 
 def delete_document(doc_id: str) -> bool:
     """Delete a document and its source bytes, leaving task policy to callers."""
-    existed = DOCUMENTS.pop(doc_id, None) is not None
-    DOCUMENT_SOURCES.pop(doc_id, None)
+    existed = doc_id in DOCUMENTS
+    error_count = 0
+    error_types: list[str] = []
     for hook in tuple(_DOCUMENT_DELETE_HOOKS):
-        hook(doc_id)
+        try:
+            hook(doc_id)
+        except Exception as exc:
+            error_count += 1
+            error_type = type(exc).__name__
+            if error_type not in error_types and len(error_types) < 8:
+                error_types.append(error_type)
+    if error_count:
+        raise DocumentDeleteHookError(error_count, tuple(error_types))
+    DOCUMENTS.pop(doc_id, None)
+    DOCUMENT_SOURCES.pop(doc_id, None)
     return existed
 
 
 def register_document_delete_hook(hook: Callable[[str], None]) -> None:
+    """Register one idempotent deletion coordinator for a document.
+
+    Task9 must register a single coordinator that records durable intent and
+    performs artifact plus repository cleanup transactionally at its own layer;
+    generic independent destructive hooks are only a compatibility seam.
+    """
     if not callable(hook):
         raise TypeError("document delete hook must be callable")
     if hook not in _DOCUMENT_DELETE_HOOKS:

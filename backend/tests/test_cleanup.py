@@ -4,12 +4,14 @@ import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
+import pytest
 from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 
 from app.agent.artifacts import AgentArtifactStore
 from app.agent.domain import AgentEvent, AgentRunSnapshot
 from app.agent.repository import AgentRepository
+from app.services.store import DocumentDeleteHookError
 from app.config import update_runtime_settings
 from app.main import _retention_cleanup_loop, app
 from app.models.document import Document, Segment
@@ -394,16 +396,17 @@ def test_document_delete_hooks_dedupe_and_notify_repository_and_artifacts(tmp_pa
     )
     callbacks = []
 
-    def repository_hook(doc_id):
-        callbacks.append((doc_id, repository.delete_run_links_for_document(doc_id)))
+    def deletion_coordinator(doc_id):
+        artifact_deleted = artifact_store.delete(doc_id)
+        repository_deleted = repository.delete_run_links_for_document(doc_id)
+        callbacks.append((doc_id, artifact_deleted, repository_deleted))
 
-    register_document_delete_hook(artifact_store.delete)
-    register_document_delete_hook(artifact_store.delete)
-    register_document_delete_hook(repository_hook)
+    register_document_delete_hook(deletion_coordinator)
+    register_document_delete_hook(deletion_coordinator)
     save_document(document)
 
     assert delete_document_and_tasks(document.doc_id) == (True, 0)
-    assert callbacks == [(document.doc_id, 1)]
+    assert callbacks == [(document.doc_id, True, 1)]
     assert repository.get_run("hook-run") is None
     with sqlite3.connect(tmp_path / "agent.sqlite3") as connection:
         assert connection.execute("select count(*) from agent_runs").fetchone()[0] == 0
@@ -411,3 +414,81 @@ def test_document_delete_hooks_dedupe_and_notify_repository_and_artifacts(tmp_pa
         assert connection.execute("select count(*) from agent_checkpoints").fetchone()[0] == 0
     assert not artifact_store.document_dir(document.doc_id).exists()
     clear_document_delete_hooks()
+
+
+def test_delete_document_runs_all_hooks_and_retains_memory_on_failure():
+    document = Document(doc_id="failing-hook-doc", filename="paper.txt")
+    save_document(document, source_bytes=b"source")
+    called = []
+
+    def first_hook(doc_id):
+        called.append(("first", doc_id))
+        raise RuntimeError("secret hook failure")
+
+    def second_hook(doc_id):
+        called.append(("second", doc_id))
+
+    register_document_delete_hook(first_hook)
+    register_document_delete_hook(second_hook)
+
+    with pytest.raises(DocumentDeleteHookError) as error:
+        delete_document_and_tasks(document.doc_id)
+
+    assert called == [("first", document.doc_id), ("second", document.doc_id)]
+    assert error.value.error_count == 1
+    assert "secret hook failure" not in str(error.value)
+    assert get_document(document.doc_id) is document
+    assert get_source_bytes(document.doc_id) == b"source"
+
+
+def test_delete_document_reports_second_hook_failure_after_all_hooks_run():
+    document = Document(doc_id="second-failing-hook-doc", filename="paper.txt")
+    save_document(document)
+    called = []
+
+    def first_hook(doc_id):
+        called.append("first")
+
+    def second_hook(doc_id):
+        called.append("second")
+        raise ValueError("another hidden failure")
+
+    def third_hook(doc_id):
+        called.append("third")
+
+    register_document_delete_hook(first_hook)
+    register_document_delete_hook(second_hook)
+    register_document_delete_hook(third_hook)
+    with pytest.raises(DocumentDeleteHookError) as error:
+        delete_document_and_tasks(document.doc_id)
+
+    assert called == ["first", "second", "third"]
+    assert error.value.error_count == 1
+    assert "another hidden failure" not in str(error.value)
+    assert get_document(document.doc_id) is document
+
+
+def test_cleanup_continues_after_hook_failure_and_retry_succeeds(monkeypatch):
+    failed = Document(doc_id="cleanup-failed-hook", filename="failed.txt")
+    other = Document(doc_id="cleanup-other", filename="other.txt")
+    save_document(failed)
+    save_document(other)
+    save_task("failed-task", {"task_id": "failed-task", "doc_id": failed.doc_id, "status": "completed", "finished_at": time.time() - 2})
+    save_task("other-task", {"task_id": "other-task", "doc_id": other.doc_id, "status": "completed", "finished_at": time.time() - 2})
+
+    def failing_hook(doc_id):
+        if doc_id == failed.doc_id:
+            raise RuntimeError("hidden failure")
+
+    register_document_delete_hook(failing_hook)
+    monkeypatch.setenv("RETENTION_HOURS", "0")
+    cleanup_expired_items()
+
+    assert get_document(failed.doc_id) is failed
+    assert get_task("failed-task") is not None
+    assert get_document(other.doc_id) is None
+    assert get_task("other-task") is None
+
+    clear_document_delete_hooks()
+    cleanup_expired_items()
+    assert get_document(failed.doc_id) is None
