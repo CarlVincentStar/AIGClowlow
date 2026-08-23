@@ -58,16 +58,76 @@ def _fact_ids(fact: Mapping[str, Any] | None, keys: tuple[str, ...]) -> tuple[in
     return None
 
 
-def _optional_fact_ids(
-    fact: Mapping[str, Any] | None, keys: tuple[str, ...]
-) -> tuple[int, ...] | None:
-    """Missing result fields mean empty evidence; present malformed fields fail closed."""
-    if fact is None:
+def _quality_classifications(
+    run: AgentRunSnapshot,
+    facts: Mapping[str, Any],
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None:
+    quality = _fact(facts, _EVALUATE)
+    if quality is None:
         return None
-    for key in keys:
-        if key in fact:
-            return _ids(fact[key])
-    return ()
+
+    # These four fields are intentionally the sole quality classification
+    # contract.  ``unresolved_review_ids`` is not accepted as an alias here.
+    required = ("hard_failure_ids", "retryable_ids", "review_ids", "passed_ids")
+    values: dict[str, tuple[int, ...]] = {}
+    for key in required:
+        if key not in quality:
+            return None
+        parsed = _ids(quality[key])
+        if parsed is None:
+            return None
+        values[key] = parsed
+
+    hard = set(values["hard_failure_ids"])
+    retryable = set(values["retryable_ids"])
+    review = set(values["review_ids"])
+    passed = set(values["passed_ids"])
+    classifications = (hard, retryable, review, passed)
+    if any(
+        left & right
+        for index, left in enumerate(classifications)
+        for right in classifications[index + 1 :]
+    ):
+        return None
+    union = set().union(*classifications)
+    if not union:
+        return None
+
+    allowed = set(run.constraints.authorized_editable_ids) - set(
+        run.constraints.protected_seg_ids
+    )
+    if not union.issubset(allowed):
+        return None
+
+    expected_scopes: list[set[int]] = []
+    generated = _fact(facts, _GENERATE)
+    if _GENERATE in facts and generated is None:
+        return None
+    if generated is not None:
+        for key in ("generated_ids", "generated", "segment_ids"):
+            if key in generated:
+                parsed = _ids(generated[key])
+                if parsed is None or not set(parsed).issubset(allowed):
+                    return None
+                expected_scopes.append(set(parsed))
+                break
+
+    for key in ("evaluated_ids", "evaluated_scope", "segment_ids"):
+        if key in quality:
+            parsed = _ids(quality[key])
+            if parsed is None or not set(parsed).issubset(allowed):
+                return None
+            expected_scopes.append(set(parsed))
+            break
+
+    if any(scope != union for scope in expected_scopes):
+        return None
+    return (
+        values["hard_failure_ids"],
+        values["retryable_ids"],
+        values["review_ids"],
+        values["passed_ids"],
+    )
 
 
 def _bounded_scope(
@@ -180,14 +240,10 @@ class DeterministicPlanner:
     def _after_quality(
         self, run: AgentRunSnapshot, facts: Mapping[str, Any]
     ) -> PlannerDecision:
-        quality = _fact(facts, _EVALUATE)
-        if quality is None:
-            return _human("Quality evidence is malformed and needs human review.")
-        hard = _optional_fact_ids(quality, ("hard_failure_ids",))
-        review = _optional_fact_ids(quality, ("review_ids", "unresolved_review_ids"))
-        retryable = _optional_fact_ids(quality, ("retryable_ids",))
-        if hard is None or review is None or retryable is None:
+        classifications = _quality_classifications(run, facts)
+        if classifications is None:
             return _human("Quality evidence is incomplete and needs human review.")
+        hard, retryable, review, passed_values = classifications
         if hard:
             return _human("Integrity failures require a human checkpoint.")
         if review:
@@ -200,7 +256,7 @@ class DeterministicPlanner:
                 observation="A final bounded review checkpoint can be presented.",
             )
 
-        passed = set(_optional_fact_ids(quality, ("passed_ids",)) or ())
+        passed = set(passed_values)
         hard_ids = set(hard)
         review_ids = set(review)
         protected = set(run.constraints.protected_seg_ids)
