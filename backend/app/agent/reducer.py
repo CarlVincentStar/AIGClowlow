@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import isfinite
 from typing import Any
 
 from pydantic import ValidationError
@@ -55,6 +56,24 @@ def _nonnegative_int(value: Any) -> int | None:
     return None
 
 
+def _planner_call_count(payload: Mapping[str, Any], *, default: int = 0) -> int:
+    value = _fact(payload, "planner_calls")
+    # One ordinary proposal consumes one call; a repaired proposal or an
+    # invalid-output checkpoint may account for exactly two calls.  Larger
+    # caller-controlled increments fail closed to the event-specific default.
+    return value if type(value) is int and value in {1, 2} else default
+
+
+def _elapsed_seconds(payload: Mapping[str, Any]) -> float | None:
+    value = _fact(payload, "elapsed_seconds")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    if not isfinite(numeric) or numeric < 0:
+        return None
+    return numeric
+
+
 def _safe_reason(event: AgentEvent) -> str:
     reason = _fact(event.payload, "reason")
     if isinstance(reason, str):
@@ -103,12 +122,17 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
     result.updated_at = event.created_at
     result.current_step_id = event.step_id
     payload = event.payload
+    elapsed = _elapsed_seconds(payload)
+    if elapsed is not None:
+        result.usage.elapsed_seconds = max(
+            result.usage.elapsed_seconds, elapsed
+        )
 
     if event_type == "run.created":
         result.status = "planning"
     elif event_type == "plan.proposed":
         result.status = "planning"
-        result.usage.planner_calls += 1
+        result.usage.planner_calls += _planner_call_count(payload, default=1)
         result.plan_revision += 1
     elif event_type == "policy.approved":
         result.status = "executing"
@@ -128,6 +152,7 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         else:
             result.usage.consecutive_no_progress += 1
     elif event_type == "checkpoint.requested":
+        result.usage.planner_calls += _planner_call_count(payload)
         result.open_checkpoint = _build_checkpoint(payload)
         result.status = "awaiting_human"
     elif event_type == "checkpoint.resolved":
@@ -164,10 +189,15 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         result.cancel_requested = True
     elif event_type == "run.cancelled":
         result.status = "cancelled"
+        result.open_checkpoint = None
+        result.pause_requested = False
         result.cancel_requested = False
         result.terminal_reason = _safe_reason(event)
     elif event_type in {"run.completed", "run.completed_with_errors", "run.failed"}:
         result.status = event_type.removeprefix("run.")
+        result.open_checkpoint = None
+        result.pause_requested = False
+        result.cancel_requested = False
         result.terminal_reason = _safe_reason(event)
 
     return result

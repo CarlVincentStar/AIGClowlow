@@ -44,6 +44,18 @@ class InvalidEventTime(RepositoryError):
     """An event timestamp cannot be applied to the stored run timeline."""
 
 
+class ProviderReservationRejected(RepositoryError):
+    """A provider call failed the durable pre-call authority gate."""
+
+
+class ProviderReservationBudgetExhausted(ProviderReservationRejected):
+    """No durable provider-call allowance remains."""
+
+
+class ProviderReservationCancelled(ProviderReservationRejected):
+    """Cancellation was observed at the durable pre-call boundary."""
+
+
 _TERMINAL = {"completed", "completed_with_errors", "cancelled", "failed"}
 _MAX_TTL_SECONDS = 7 * 24 * 60 * 60
 _MAX_OWNER_LENGTH = 128
@@ -140,6 +152,17 @@ class AgentRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_checkpoints_run_id
                   ON agent_checkpoints(run_id);
+                CREATE TABLE IF NOT EXISTS agent_provider_call_reservations (
+                  reservation_id TEXT PRIMARY KEY,
+                  run_id TEXT NOT NULL REFERENCES agent_runs(run_id) ON DELETE CASCADE,
+                  step_id TEXT NOT NULL,
+                  lease_owner TEXT NOT NULL,
+                  status TEXT NOT NULL CHECK(status IN ('pending', 'committed')),
+                  reserved_at TEXT NOT NULL,
+                  committed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_provider_calls_run_step
+                  ON agent_provider_call_reservations(run_id, step_id, status);
                 """
             )
             connection.commit()
@@ -259,6 +282,29 @@ class AgentRepository:
         owner, now, _ = self._lease_args(owner, now, 1)
         return self._append_event(event, expected_version, lease_owner=owner, lease_now=now)
 
+    def append_tool_outcome_guarded(
+        self,
+        event: AgentEvent,
+        expected_version: int,
+        owner: str,
+        now: datetime,
+    ) -> AgentRunSnapshot:
+        """Commit one tool outcome and its provider reservations atomically.
+
+        Reservations are a durable consumed-attempt ledger.  The reducer's
+        ``usage.provider_calls`` remains event-derived; finalizing only changes
+        reservation status, so committed usage is never added twice.
+        """
+
+        owner, now, _ = self._lease_args(owner, now, 1)
+        return self._append_event(
+            event,
+            expected_version,
+            lease_owner=owner,
+            lease_now=now,
+            finalize_provider_reservations=True,
+        )
+
     def _append_event(
         self,
         event: AgentEvent,
@@ -266,6 +312,7 @@ class AgentRepository:
         *,
         lease_owner: str | None = None,
         lease_now: datetime | None = None,
+        finalize_provider_reservations: bool = False,
     ) -> AgentRunSnapshot:
         if type(expected_version) is not int or expected_version < 0:
             raise ValueError("expected_version must be a nonnegative integer")
@@ -303,6 +350,17 @@ class AgentRepository:
                     ).fetchone()
                     if existing:
                         raise DuplicateToolCall("tool call already recorded")
+                if finalize_provider_reservations:
+                    if sanitized.event_type not in {"tool.completed", "tool.failed"}:
+                        raise RepositoryError("provider reservations require a tool outcome")
+                    pending_calls = connection.execute(
+                        """SELECT COUNT(*) FROM agent_provider_call_reservations
+                        WHERE run_id = ? AND step_id = ? AND status = 'pending'""",
+                        (sanitized.run_id, sanitized.step_id),
+                    ).fetchone()[0]
+                    event_calls = sanitized.payload.get("provider_calls")
+                    if type(event_calls) is not int or event_calls != pending_calls:
+                        raise RepositoryError("provider reservation count is inconsistent")
                 new_snapshot = reduce_event(snapshot, sanitized)
                 self._checkpoint_row(connection, sanitized, new_snapshot)
                 connection.execute(
@@ -331,6 +389,13 @@ class AgentRepository:
                         sanitized.run_id,
                     ),
                 )
+                if finalize_provider_reservations:
+                    connection.execute(
+                        """UPDATE agent_provider_call_reservations
+                        SET status = 'committed', committed_at = ?
+                        WHERE run_id = ? AND step_id = ? AND status = 'pending'""",
+                        (_iso(commit_time), sanitized.run_id, sanitized.step_id),
+                    )
                 result = new_snapshot
                 connection.commit()
                 return result
@@ -342,6 +407,142 @@ class AgentRepository:
                 if "idempotency" in str(exc).lower():
                     raise DuplicateToolCall("tool call already recorded") from exc
                 raise ConcurrentUpdate("event conflicts with stored state") from exc
+            except Exception:
+                connection.rollback()
+                raise
+
+    @staticmethod
+    def _bounded_storage_id(value: str, *, name: str) -> str:
+        if not isinstance(value, str) or not value.strip() or len(value.strip()) > 128:
+            raise ValueError(f"{name} must be nonblank and bounded")
+        return value.strip()
+
+    def has_idempotency_key(self, run_id: str, idempotency_key: str) -> bool:
+        run_id = self._bounded_storage_id(run_id, name="run_id")
+        idempotency_key = self._bounded_storage_id(
+            idempotency_key, name="idempotency_key"
+        )
+        with self._connection() as connection:
+            return (
+                connection.execute(
+                    "SELECT 1 FROM agent_events WHERE run_id = ? AND idempotency_key = ?",
+                    (run_id, idempotency_key),
+                ).fetchone()
+                is not None
+            )
+
+    def count_provider_call_reservations(
+        self, run_id: str, *, step_id: str | None = None, pending_only: bool = False
+    ) -> int:
+        run_id = self._bounded_storage_id(run_id, name="run_id")
+        clauses = ["run_id = ?"]
+        parameters: list[str] = [run_id]
+        if step_id is not None:
+            clauses.append("step_id = ?")
+            parameters.append(self._bounded_storage_id(step_id, name="step_id"))
+        if pending_only:
+            clauses.append("status = 'pending'")
+        with self._connection() as connection:
+            return int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM agent_provider_call_reservations WHERE "
+                    + " AND ".join(clauses),
+                    parameters,
+                ).fetchone()[0]
+            )
+
+    def reserve_provider_call(
+        self,
+        run_id: str,
+        owner: str,
+        step_id: str,
+        reservation_id: str,
+        now: datetime,
+    ) -> int:
+        """Atomically authorize and consume one real provider attempt.
+
+        The reservation row is never deleted during a run.  Its total count is
+        therefore the crash-safe provider-call budget authority, while the
+        event-derived snapshot records only finalized tool-step usage.
+        """
+
+        run_id = self._bounded_storage_id(run_id, name="run_id")
+        step_id = self._bounded_storage_id(step_id, name="step_id")
+        reservation_id = self._bounded_storage_id(
+            reservation_id, name="reservation_id"
+        )
+        owner, now, _ = self._lease_args(owner, now, 1)
+        with self._connection() as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                commit_time = self._commit_time()
+                row = connection.execute(
+                    "SELECT * FROM agent_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise RunNotFound("run not found")
+                snapshot = self._snapshot_from_row(row)
+                expiry = _parse_iso(row["lease_expires_at"])
+                effective_now = max(now, commit_time)
+                if (
+                    row["lease_owner"] != owner
+                    or expiry is None
+                    or expiry <= effective_now
+                ):
+                    raise LeaseLost("run lease is no longer held")
+                if snapshot.cancel_requested:
+                    raise ProviderReservationCancelled(
+                        "provider call cancelled"
+                    )
+                if (
+                    snapshot.status != "executing"
+                    or snapshot.current_step_id != step_id
+                    or snapshot.pause_requested
+                    or snapshot.open_checkpoint is not None
+                ):
+                    raise ProviderReservationRejected(
+                        "provider call is not authorized"
+                    )
+                consumed = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM agent_provider_call_reservations WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()[0]
+                )
+                # Preserve safety for a database upgraded from an earlier
+                # snapshot that already contains committed usage but no ledger.
+                consumed = max(consumed, snapshot.usage.provider_calls)
+                if consumed >= snapshot.budget.max_provider_calls:
+                    raise ProviderReservationBudgetExhausted(
+                        "provider call budget exhausted"
+                    )
+                try:
+                    connection.execute(
+                        """INSERT INTO agent_provider_call_reservations
+                        (reservation_id, run_id, step_id, lease_owner, status,
+                         reserved_at, committed_at)
+                        VALUES (?, ?, ?, ?, 'pending', ?, NULL)""",
+                        (
+                            reservation_id,
+                            run_id,
+                            step_id,
+                            owner,
+                            _iso(commit_time),
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise ProviderReservationRejected(
+                        "provider reservation already exists"
+                    ) from exc
+                connection.commit()
+                return consumed + 1
+            except (
+                LeaseLost,
+                ProviderReservationRejected,
+                RunNotFound,
+            ):
+                connection.rollback()
+                raise
             except Exception:
                 connection.rollback()
                 raise

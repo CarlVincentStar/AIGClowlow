@@ -12,6 +12,7 @@ from app.services.segment_executor import (
     ProviderCallBudgetExhausted,
     ProviderCallCancelled,
     ProviderCallRejected,
+    ProviderCallStorageFailed,
     QualityCheckFailed,
     QualityCheckRetry,
 )
@@ -41,6 +42,7 @@ class _ExecutionOutcome:
 
 _NON_RETRYABLE_FAILURE_CODES = frozenset(
     {
+        "provider_gate_storage_failed",
         "provider_call_cancelled",
         "provider_call_rejected",
         "provider_budget_exhausted",
@@ -48,6 +50,7 @@ _NON_RETRYABLE_FAILURE_CODES = frozenset(
     }
 )
 _ERROR_PRIORITY = {
+    "provider_gate_storage_failed": -1,
     "provider_call_cancelled": 0,
     "provider_call_rejected": 1,
     "provider_budget_exhausted": 2,
@@ -177,6 +180,15 @@ async def _execute_one(context: ToolContext, segment: Segment) -> _ExecutionOutc
                 failure_code="quality_retry_exhausted",
             )
             return _ExecutionOutcome(segment.seg_id, False, "quality_retry_exhausted")
+        except ProviderCallStorageFailed:
+            mark_rewrite_failed(
+                segment,
+                "provider gate storage failed",
+                failure_code="provider_gate_storage_failed",
+            )
+            return _ExecutionOutcome(
+                segment.seg_id, False, "provider_gate_storage_failed"
+            )
         except ProviderCallBudgetExhausted:
             mark_rewrite_failed(
                 segment,
@@ -304,6 +316,11 @@ def _execution_result(
         key=lambda item: _ERROR_PRIORITY.get(item, len(_ERROR_PRIORITY)),
     )
     error_metadata = {
+        "provider_gate_storage_failed": (
+            "provider call authority could not be persisted",
+            False,
+            "storage_failure",
+        ),
         "quality_hard_failure": (
             "one or more segment rewrites failed a hard quality check",
             False,

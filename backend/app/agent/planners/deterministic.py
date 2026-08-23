@@ -200,6 +200,41 @@ class DeterministicPlanner:
         if context.validation_error is not None:
             return _human("Planner output needs bounded human review.")
 
+        resolution = _fact(facts, "checkpoint.resolved")
+        if resolution is not None:
+            resolved_as = resolution.get("resolution")
+            if resolved_as in {
+                "keep_original",
+                "continue_without_failed_segments",
+            }:
+                return _decision(
+                    None,
+                    action="finish",
+                    reason="The explicit human resolution is ready for final review.",
+                    observation="A final bounded review checkpoint can be presented.",
+                )
+            if resolved_as == "retry_selected_within_budget":
+                raw_retry = _ids(resolution.get("retryable_ids"))
+                retry_scope = _bounded_scope(run, raw_retry)
+                if (
+                    not retry_scope
+                    or raw_retry is None
+                    or set(retry_scope) != set(raw_retry)
+                ):
+                    return _human(
+                        "The checkpoint resolution has no safe retryable scope."
+                    )
+                return _decision(
+                    _RETRY,
+                    arguments={
+                        "segment_ids": list(retry_scope),
+                        "candidate_count": run.constraints.candidate_count,
+                    },
+                    reason="Retry only the human-authorized retryable segments.",
+                    observation="Retry evidence for the selected bounded scope.",
+                )
+            return _human("The checkpoint resolution needs bounded human review.")
+
         # A quality fact is terminal evidence for this turn.  Handling it
         # first also means a recovered run cannot restart broad discovery.
         if _RETRY in facts and _EVALUATE not in facts:

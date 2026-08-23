@@ -8,6 +8,7 @@ from pydantic.json_schema import SkipJsonSchema
 SegmentType = Literal["heading", "paragraph", "table_cell", "caption"]
 SegmentStatus = Literal["pending", "done", "failed", "skipped"]
 SegmentFailureCode = Literal[
+    "provider_gate_storage_failed",
     "provider_budget_exhausted",
     "provider_call_cancelled",
     "provider_call_rejected",

@@ -97,12 +97,27 @@ def test_initialize_creates_exact_schema_foreign_keys_and_wal(tmp_path):
     repo.initialize()
     with sqlite3.connect(path) as connection:
         tables = {row[0] for row in connection.execute("select name from sqlite_master where type='table'")}
-        assert {"agent_runs", "agent_events", "agent_checkpoints"} <= tables
+        assert {
+            "agent_runs",
+            "agent_events",
+            "agent_checkpoints",
+            "agent_provider_call_reservations",
+        } <= tables
         indexes = {row[1] for row in connection.execute("pragma index_list(agent_runs)")}
         assert "idx_agent_runs_doc_status" in indexes
         checkpoint_indexes = {row[1] for row in connection.execute("pragma index_list(agent_checkpoints)")}
         assert "idx_agent_checkpoints_run_id" in checkpoint_indexes
+        provider_indexes = {
+            row[1]
+            for row in connection.execute(
+                "pragma index_list(agent_provider_call_reservations)"
+            )
+        }
+        assert "idx_agent_provider_calls_run_step" in provider_indexes
         assert connection.execute("pragma foreign_key_list(agent_events)").fetchone()[2] == "agent_runs"
+        assert connection.execute(
+            "pragma foreign_key_list(agent_provider_call_reservations)"
+        ).fetchone()[2] == "agent_runs"
         assert connection.execute("pragma journal_mode").fetchone()[0].lower() == "wal"
         run_columns = [row[1] for row in connection.execute("pragma table_info(agent_runs)")]
         assert run_columns == ["run_id", "doc_id", "status", "version", "last_sequence", "snapshot_json", "created_at", "updated_at", "lease_owner", "lease_expires_at", "heartbeat_at"]

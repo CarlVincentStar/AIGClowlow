@@ -211,6 +211,117 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
 
 
 @pytest.mark.asyncio
+async def test_model_planner_projects_checkpoint_resolution_as_typed_control_fact(
+    run_snapshot,
+):
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return _completion()
+
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
+    await planner.propose(
+        PlannerContext(
+            run=run_snapshot,
+            facts={
+                "checkpoint.resolved": {
+                    "resolution": "retry_selected_within_budget",
+                    "scope_ids": [1],
+                    "retryable_ids": [1],
+                    "scope_unchanged": True,
+                    "free_text": "private paragraph must not leave",
+                    "quality_classification": {
+                        "issues": ["private provider raw"]
+                    },
+                }
+            },
+            recent_events=[],
+        )
+    )
+
+    public = json.loads(seen["messages"][1]["content"])
+    assert public["checkpoint_resolution"] == {
+        "resolution": "retry_selected_within_budget",
+        "scope_ids": [1],
+        "retryable_ids": [1],
+        "scope_unchanged": True,
+    }
+    serialized = json.dumps(public)
+    assert "private paragraph" not in serialized
+    assert "private provider raw" not in serialized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resolution_fact",
+    [
+        {
+            "resolution": "unlisted_resolution",
+            "scope_ids": [1],
+            "retryable_ids": [],
+            "scope_unchanged": True,
+        },
+        {
+            "resolution": "keep_original",
+            "scope_ids": [2],
+            "retryable_ids": [],
+            "scope_unchanged": True,
+        },
+        {
+            "resolution": "keep_original",
+            "scope_ids": [0],
+            "retryable_ids": [],
+            "scope_unchanged": True,
+        },
+        {
+            "resolution": "retry_selected_within_budget",
+            "scope_ids": [1],
+            "retryable_ids": [2],
+            "scope_unchanged": True,
+        },
+        {
+            "resolution": "keep_original",
+            "scope_ids": [1],
+            "retryable_ids": [],
+            "scope_unchanged": False,
+        },
+    ],
+)
+async def test_model_planner_drops_malformed_checkpoint_control_facts(
+    run_snapshot,
+    resolution_fact: dict[str, Any],
+):
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return _completion()
+
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
+    await planner.propose(
+        PlannerContext(
+            run=run_snapshot,
+            facts={"checkpoint.resolved": resolution_fact},
+            recent_events=[],
+        )
+    )
+
+    public = json.loads(seen["messages"][1]["content"])
+    assert "checkpoint_resolution" not in public
+
+
+@pytest.mark.asyncio
 async def test_model_planner_uses_configured_timeout(run_snapshot):
     seen: dict[str, Any] = {}
 

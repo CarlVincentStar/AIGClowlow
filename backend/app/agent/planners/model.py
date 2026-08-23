@@ -29,6 +29,15 @@ _MAX_BATCH_SIZE = 20
 _MAX_CANDIDATE_COUNT = 3
 _MAX_ATTEMPTS = 3
 _VALID_STATUSES = frozenset({"succeeded", "partial", "rejected", "failed"})
+_CHECKPOINT_RESOLUTIONS = frozenset(
+    {
+        "keep_original",
+        "retry_selected_within_budget",
+        "continue_without_failed_segments",
+        "end_run_for_manual_review",
+        "enter_manual_review",
+    }
+)
 _EVENT_SUMMARIES = {
     "run.created": "Run created.",
     "plan.proposed": "Plan proposed.",
@@ -336,6 +345,44 @@ def _project_facts(facts: Any) -> dict[str, dict[str, Any]]:
     return projected
 
 
+def _project_checkpoint_resolution(
+    context: PlannerContext,
+) -> dict[str, Any] | None:
+    facts = context.facts
+    if not isinstance(facts, dict):
+        return None
+    value = facts.get("checkpoint.resolved")
+    if not isinstance(value, dict):
+        return None
+    resolution = value.get("resolution")
+    scope_ids = _bounded_ids(value.get("scope_ids"))
+    retryable_ids = _bounded_ids(value.get("retryable_ids"))
+    if (
+        resolution not in _CHECKPOINT_RESOLUTIONS
+        or value.get("scope_unchanged") is not True
+        or scope_ids is None
+        or retryable_ids is None
+    ):
+        return None
+    authorized = set(context.run.constraints.authorized_editable_ids)
+    protected = set(context.run.constraints.protected_seg_ids)
+    scope = set(scope_ids)
+    retryable = set(retryable_ids)
+    if (
+        not scope.issubset(authorized)
+        or scope & protected
+        or not retryable.issubset(scope)
+        or (resolution == "retry_selected_within_budget" and not retryable)
+    ):
+        return None
+    return {
+        "resolution": resolution,
+        "scope_ids": scope_ids,
+        "retryable_ids": retryable_ids,
+        "scope_unchanged": True,
+    }
+
+
 _AUTHORIZATION_BEARER = re.compile(
     r"(?i)\bauthorization\s*[:=]\s*bearer\s+[^\s,;]+"
 )
@@ -397,6 +444,9 @@ def _public_context(context: PlannerContext, credential: str) -> dict[str, Any]:
         "facts": _project_facts(context.facts),
         "recent_event_summaries": events,
     }
+    checkpoint_resolution = _project_checkpoint_resolution(context)
+    if checkpoint_resolution is not None:
+        public["checkpoint_resolution"] = checkpoint_resolution
     if context.validation_error is not None:
         public["validation_error"] = (
             "Previous planner output failed structured validation."

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from math import isfinite
@@ -32,6 +33,24 @@ _SUFFIX_SENSITIVE = {
     "style_sample",
     "request_headers",
 }
+_AUTHORIZATION_BEARER = re.compile(
+    r"(?i)\bauthorization\s*[:=]\s*bearer\s+[^\s,;]+"
+)
+_BEARER = re.compile(r"(?i)\bbearer\s+[^\s,;]+")
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)\b(api[_-]?key|authorization|token|secret|password)\s*[:=]\s*[^\s,;]+"
+)
+
+
+def _redact_credential_text(value: str) -> tuple[str, bool]:
+    result = _AUTHORIZATION_BEARER.sub("authorization=[REDACTED]", value)
+    result = _BEARER.sub("Bearer [REDACTED]", result)
+    result = _CREDENTIAL_ASSIGNMENT.sub(
+        lambda match: f"{match.group(1)}=[REDACTED]", result
+    )
+    return result, result != value
+
+
 def _sensitive_key(key: Any) -> bool:
     if not isinstance(key, str):
         return False
@@ -47,9 +66,10 @@ def _sensitive_key(key: Any) -> bool:
                 continue
             following = index + width
             if (
-                sensitive in {"token", "raw"}
+                sensitive in {"token", "raw", "style_sample"}
                 and following < len(segments)
-                and segments[following] == "count"
+                and segments[following]
+                == ("configured" if sensitive == "style_sample" else "count")
                 and following + 1 == len(segments)
             ):
                 continue
@@ -83,9 +103,10 @@ def _sanitize(value: Any, *, sensitive: bool = False) -> tuple[Any, bool]:
     if sensitive:
         return "[REDACTED]", True
     if isinstance(value, str):
+        value, credentials_redacted = _redact_credential_text(value)
         if len(value) > 500:
             return value[:500], True
-        return value, False
+        return value, credentials_redacted
     if value is None or isinstance(value, (bool, int)):
         return value, False
     if isinstance(value, float):

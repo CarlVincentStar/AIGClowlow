@@ -51,6 +51,10 @@ class ProviderCallCancelled(ProviderCallRejected):
     """The owning run was cancelled before the provider call started."""
 
 
+class ProviderCallStorageFailed(ProviderCallRejected):
+    """The durable pre-call authority store could not be read or written."""
+
+
 class ProviderCallGate(Protocol):
     """Atomic pre-call authority boundary.
 
