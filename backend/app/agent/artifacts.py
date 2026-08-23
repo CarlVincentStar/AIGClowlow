@@ -615,9 +615,9 @@ class AgentArtifactStore:
                 except BaseException:
                     pass
                 self._fsync_fd(document_fd)
-            os.close(generations_fd)
             raise
-        os.close(generations_fd)
+        finally:
+            os.close(generations_fd)
         try:
             try:
                 self._cleanup_generation_tree(document_fd, generation_name)

@@ -256,6 +256,37 @@ def test_mirror_and_manifest_restore_double_fault_keeps_selected_generation(tmp_
     assert source == b"new"
 
 
+def test_double_fault_releases_generation_directory_fd(tmp_path, monkeypatch):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+    opened_generations: list[int] = []
+    closed: set[int] = set()
+    original_open = AgentArtifactStore._open_child_directory
+    original_close = os.close
+
+    def track_open(parent_fd, name, *, create):
+        fd = original_open(parent_fd, name, create=create)
+        if name == "generations":
+            opened_generations.append(fd)
+        return fd
+
+    def track_close(fd):
+        closed.add(fd)
+        original_close(fd)
+
+    monkeypatch.setattr(AgentArtifactStore, "_open_child_directory", staticmethod(track_open))
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(store, "_write_compatibility_mirrors", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("mirror failure")))
+    monkeypatch.setattr(store, "_restore_manifest", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("restore failure")))
+
+    for _ in range(3):
+        with pytest.raises((RuntimeError, ArtifactError)):
+            store.save(_document(), source_bytes=b"new")
+
+    assert opened_generations
+    assert all(fd in closed for fd in opened_generations)
+
+
 def test_staging_failure_cleans_every_owned_temp(tmp_path, monkeypatch):
     store = AgentArtifactStore(tmp_path / "artifacts")
     store.save(_document(), source_bytes=b"old")
