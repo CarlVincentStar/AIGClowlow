@@ -208,6 +208,24 @@ def test_leases_exclude_second_worker_renew_and_takeover_without_version_change(
     assert repo.get_run("run-1").version == 0
 
 
+def test_same_owner_out_of_order_renew_and_heartbeat_preserve_authoritative_times(tmp_path):
+    repo = setup_repo(tmp_path)
+    now = datetime(2026, 8, 23, 12, tzinfo=UTC)
+    assert repo.acquire_lease("run-1", "worker-a", now, ttl_seconds=30)
+    assert repo.acquire_lease("run-1", "worker-a", now + timedelta(seconds=10), ttl_seconds=30)
+    before = repo.get_run("run-1")
+    assert not repo.acquire_lease("run-1", "worker-a", now + timedelta(seconds=5), ttl_seconds=60)
+    after_acquire = repo.get_run("run-1")
+    assert after_acquire.lease_expires_at == before.lease_expires_at
+    assert after_acquire.heartbeat_at == before.heartbeat_at
+    assert repo.heartbeat("run-1", "worker-a", now + timedelta(seconds=20), ttl_seconds=30)
+    before = repo.get_run("run-1")
+    assert not repo.heartbeat("run-1", "worker-a", now + timedelta(seconds=15), ttl_seconds=60)
+    after_heartbeat = repo.get_run("run-1")
+    assert after_heartbeat.lease_expires_at == before.lease_expires_at
+    assert after_heartbeat.heartbeat_at == before.heartbeat_at
+
+
 def test_heartbeat_requires_current_live_owner_and_release_matches_owner(tmp_path):
     repo = setup_repo(tmp_path)
     now = datetime(2026, 8, 23, tzinfo=UTC)
@@ -268,8 +286,8 @@ def test_active_run_partial_unique_index_allows_only_one_active_run(tmp_path):
 
 
 def test_guarded_append_is_fenced_after_lease_takeover(tmp_path):
-    repo = setup_repo(tmp_path)
     now = datetime(2026, 8, 23, 12, tzinfo=UTC)
+    repo = setup_repo(tmp_path, clock=lambda: now + timedelta(seconds=31))
     assert repo.acquire_lease("run-1", "worker-a", now, ttl_seconds=30)
     assert repo.list_stale_active_runs(now + timedelta(seconds=31))[0].run_id == "run-1"
     assert repo.acquire_lease("run-1", "worker-b", now + timedelta(seconds=31), ttl_seconds=30)
@@ -281,10 +299,10 @@ def test_guarded_append_is_fenced_after_lease_takeover(tmp_path):
 
 
 def test_guarded_append_does_not_allow_recovery_to_reacquire_or_pause_after_takeover(tmp_path):
-    repo = setup_repo(tmp_path)
     now = datetime(2026, 8, 23, 12, tzinfo=UTC)
-    assert repo.acquire_lease("run-1", "worker-a", now, ttl_seconds=1)
     stale_at = now + timedelta(seconds=2)
+    repo = setup_repo(tmp_path, clock=lambda: stale_at)
+    assert repo.acquire_lease("run-1", "worker-a", now, ttl_seconds=1)
     assert repo.list_stale_active_runs(stale_at)[0].run_id == "run-1"
     assert repo.acquire_lease("run-1", "worker-b", stale_at, ttl_seconds=30)
     assert not repo.acquire_lease("run-1", "recovery", stale_at, ttl_seconds=30)
@@ -292,6 +310,20 @@ def test_guarded_append_does_not_allow_recovery_to_reacquire_or_pause_after_take
         repo.append_event_guarded(
             event(), expected_version=0, owner="recovery", now=stale_at
         )
+    assert repo.get_run("run-1").version == 0
+
+
+def test_guarded_append_uses_transaction_clock_after_lock_wait(tmp_path):
+    now = datetime(2026, 8, 23, 12, tzinfo=UTC)
+    commit_after_expiry = now + timedelta(seconds=31)
+    clock_values = iter([now, commit_after_expiry])
+    repo = AgentRepository(tmp_path / "agent.sqlite3", clock=lambda: next(clock_values))
+    repo.initialize()
+    repo.create_run(make_run())
+    assert repo.acquire_lease("run-1", "worker-a", now, ttl_seconds=30)
+    with pytest.raises(LeaseLost):
+        repo.append_event_guarded(event(), expected_version=0, owner="worker-a", now=now)
+    assert repo.list_events("run-1") == []
     assert repo.get_run("run-1").version == 0
 
 

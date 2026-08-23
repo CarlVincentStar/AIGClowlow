@@ -280,10 +280,11 @@ class AgentRepository:
                 snapshot = self._snapshot_from_row(row)
                 if lease_owner is not None:
                     expiry = _parse_iso(row["lease_expires_at"])
+                    effective_now = max(lease_now, commit_time)
                     if (
                         row["lease_owner"] != lease_owner
                         or expiry is None
-                        or expiry <= lease_now
+                        or expiry <= effective_now
                     ):
                         raise LeaseLost("run lease is no longer held")
                 if snapshot.version != expected_version:
@@ -367,11 +368,15 @@ class AgentRepository:
         expires = now + timedelta(seconds=ttl_seconds)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT lease_owner, lease_expires_at FROM agent_runs WHERE run_id = ?", (run_id,)).fetchone()
+            row = connection.execute("SELECT lease_owner, lease_expires_at, heartbeat_at FROM agent_runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
                 connection.rollback()
                 return False
             existing_expiry = _parse_iso(row["lease_expires_at"])
+            existing_heartbeat = _parse_iso(row["heartbeat_at"])
+            if row["lease_owner"] == owner and existing_heartbeat is not None and now < existing_heartbeat:
+                connection.rollback()
+                return False
             available = row["lease_owner"] is None or existing_expiry is None or existing_expiry <= now or row["lease_owner"] == owner
             if available:
                 connection.execute(
@@ -388,9 +393,13 @@ class AgentRepository:
         expires = now + timedelta(seconds=ttl_seconds)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT lease_owner, lease_expires_at FROM agent_runs WHERE run_id = ?", (run_id,)).fetchone()
+            row = connection.execute("SELECT lease_owner, lease_expires_at, heartbeat_at FROM agent_runs WHERE run_id = ?", (run_id,)).fetchone()
             existing_expiry = _parse_iso(row["lease_expires_at"]) if row else None
             if row is None or row["lease_owner"] != owner or existing_expiry is None or existing_expiry <= now:
+                connection.rollback()
+                return False
+            existing_heartbeat = _parse_iso(row["heartbeat_at"])
+            if existing_heartbeat is not None and now < existing_heartbeat:
                 connection.rollback()
                 return False
             connection.execute(
