@@ -20,6 +20,7 @@ _CONFIGURATION_ERROR = "invalid model planner configuration"
 _REQUEST_ERROR = "planner request failed"
 _OUTPUT_ERROR = "invalid structured output"
 _MAX_RESPONSE_BYTES = 65_536
+_STREAM_CHUNK_SIZE = _MAX_RESPONSE_BYTES + 1
 _MAX_DECISION_CHARS = 16_384
 _MAX_ID = 2_147_483_647
 _MAX_FACT_IDS = 5_000
@@ -125,7 +126,7 @@ def _valid_server_text(value: Any, *, max_length: int) -> bool:
 def _valid_bearer_key(value: Any) -> bool:
     return (
         isinstance(value, str)
-        and 0 < len(value) <= 4_096
+        and 6 <= len(value) <= 4_096
         and all(33 <= ord(character) <= 126 for character in value)
         and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", value) is not None
     )
@@ -186,13 +187,10 @@ def _closed_object(properties: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _decision_schema(*, candidate_count: int, batch_size: int) -> dict[str, Any]:
+def _decision_schema(*, candidate_count: int) -> dict[str, Any]:
     segment_ids = {
         "type": "array",
-        "items": {"type": "integer", "minimum": 0, "maximum": _MAX_ID},
-        "minItems": 1,
-        "maxItems": batch_size,
-        "uniqueItems": True,
+        "items": {"type": "integer"},
     }
     arguments = {
         "anyOf": [
@@ -203,8 +201,7 @@ def _decision_schema(*, candidate_count: int, batch_size: int) -> dict[str, Any]
                     "segment_ids": segment_ids,
                     "candidate_count": {
                         "type": "integer",
-                        "minimum": candidate_count,
-                        "maximum": candidate_count,
+                        "enum": [candidate_count],
                     },
                 }
             ),
@@ -224,11 +221,9 @@ def _decision_schema(*, candidate_count: int, batch_size: int) -> dict[str, Any]
                 ]
             },
             "arguments": arguments,
-            "reason_summary": {"type": "string", "minLength": 1, "maxLength": 240},
+            "reason_summary": {"type": "string"},
             "expected_observation": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": 240,
             },
         }
     )
@@ -508,6 +503,12 @@ def _parse_decision(
 
 
 async def _read_bounded_response(response: httpx.Response) -> bytes:
+    content_encodings = response.headers.get_list("content-encoding")
+    if content_encodings and (
+        len(content_encodings) != 1
+        or content_encodings[0].strip().casefold() != "identity"
+    ):
+        raise PlannerOutputError(_OUTPUT_ERROR)
     content_lengths = response.headers.get_list("content-length")
     if content_lengths:
         if len(content_lengths) != 1:
@@ -517,8 +518,13 @@ async def _read_bounded_response(response: httpx.Response) -> bytes:
             raise PlannerOutputError(_OUTPUT_ERROR)
         if int(declared) > _MAX_RESPONSE_BYTES:
             raise PlannerOutputError(_OUTPUT_ERROR)
+    if response.is_stream_consumed:
+        payload = response.content
+        if len(payload) > _MAX_RESPONSE_BYTES:
+            raise PlannerOutputError(_OUTPUT_ERROR)
+        return payload
     payload = bytearray()
-    async for chunk in response.aiter_bytes():
+    async for chunk in response.aiter_raw(chunk_size=_STREAM_CHUNK_SIZE):
         if len(payload) + len(chunk) > _MAX_RESPONSE_BYTES:
             raise PlannerOutputError(_OUTPUT_ERROR)
         payload.extend(chunk)
@@ -577,10 +583,7 @@ class ModelPlanner:
         if self._closed:
             raise PlannerOutputError(_REQUEST_ERROR)
         try:
-            schema = _decision_schema(
-                candidate_count=self.candidate_count,
-                batch_size=self.batch_size,
-            )
+            schema = _decision_schema(candidate_count=self.candidate_count)
             body = {
                 "model": self.model,
                 "messages": [
@@ -630,6 +633,7 @@ class ModelPlanner:
                     f"{self._base_url}/chat/completions",
                     headers={
                         "Authorization": f"Bearer {self._api_key}",
+                        "Accept-Encoding": "identity",
                         "Content-Type": "application/json",
                     },
                     content=request_content,

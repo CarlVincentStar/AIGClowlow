@@ -51,6 +51,7 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
 
     async def handler(request: httpx.Request) -> httpx.Response:
         seen["authorization"] = request.headers.get("authorization")
+        seen["accept_encoding"] = request.headers.get("accept-encoding")
         seen["url"] = str(request.url)
         seen["json"] = json.loads(request.content)
         return _completion()
@@ -126,6 +127,7 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
 
     assert decision.action == "finish"
     assert seen["authorization"] == f"Bearer {secret}"
+    assert seen["accept_encoding"] == "identity"
     assert seen["url"] == "https://planner.example/v1/chat/completions"
     body = seen["json"]
     assert body["model"] == "planner-model"
@@ -233,14 +235,34 @@ def _assert_transport_schema_is_recursively_closed(node: Any) -> None:
             _assert_transport_schema_is_recursively_closed(value)
 
 
-def _assert_transport_schema_uses_supported_composition(node: Any) -> None:
+_PROVIDER_SCHEMA_KEYWORDS = {
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "enum",
+    "anyOf",
+    "items",
+}
+
+
+def _assert_provider_supported_keywords(
+    node: Any, *, property_names: bool = False
+) -> None:
     if isinstance(node, dict):
-        assert not ({"oneOf", "allOf", "not", "if", "then", "else"} & set(node))
-        for value in node.values():
-            _assert_transport_schema_uses_supported_composition(value)
+        if property_names:
+            for value in node.values():
+                _assert_provider_supported_keywords(value)
+            return
+        assert set(node).issubset(_PROVIDER_SCHEMA_KEYWORDS)
+        for key, value in node.items():
+            _assert_provider_supported_keywords(
+                value,
+                property_names=key == "properties",
+            )
     elif isinstance(node, list):
         for value in node:
-            _assert_transport_schema_uses_supported_composition(value)
+            _assert_provider_supported_keywords(value)
 
 
 @pytest.mark.asyncio
@@ -266,7 +288,7 @@ async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
 
     schema = seen["response_format"]["json_schema"]["schema"]
     _assert_transport_schema_is_recursively_closed(schema)
-    _assert_transport_schema_uses_supported_composition(schema)
+    _assert_provider_supported_keywords(schema)
     assert set(schema["required"]) == {
         "schema_version",
         "action",
@@ -285,13 +307,9 @@ async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
         {"segment_ids", "candidate_count"},
     ]
     segment_ids = argument_shapes[1]["properties"]["segment_ids"]
-    assert segment_ids["minItems"] == 1
-    assert segment_ids["maxItems"] == 7
-    assert segment_ids["uniqueItems"] is True
-    assert segment_ids["items"]["minimum"] == 0
-    assert segment_ids["items"]["maximum"] == 2_147_483_647
+    assert segment_ids == {"type": "array", "items": {"type": "integer"}}
     candidate = argument_shapes[2]["properties"]["candidate_count"]
-    assert candidate == {"type": "integer", "minimum": 3, "maximum": 3}
+    assert candidate == {"type": "integer", "enum": [3]}
 
 
 @pytest.mark.asyncio
@@ -375,6 +393,8 @@ async def test_model_planner_computes_remaining_budget_from_snapshot(run_snapsho
         ({"base_url": "http://localhost.evil/v1"}, "localhost.evil"),
         ({"base_url": "http://192.168.1.2/v1"}, "192.168.1.2"),
         ({"api_key": ""}, ""),
+        ({"api_key": "a"}, ""),
+        ({"api_key": "short"}, "short"),
         ({"api_key": "   "}, "   "),
         ({"api_key": "key\r\ninjected: header"}, "injected"),
         ({"api_key": "key\tvalue"}, "value"),
@@ -677,11 +697,15 @@ class _ChunkStream(httpx.AsyncByteStream):
 
 
 @pytest.mark.asyncio
-async def test_streaming_response_stops_immediately_after_decoded_limit(run_snapshot):
+async def test_identity_raw_response_stops_immediately_after_limit(run_snapshot):
     stream = _ChunkStream([b"x" * 65_537, b"must-not-be-consumed"])
 
     async def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, stream=stream)
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "identity"},
+            stream=stream,
+        )
 
     planner = ModelPlanner(
         base_url="https://planner.example/v1",
@@ -697,7 +721,9 @@ async def test_streaming_response_stops_immediately_after_decoded_limit(run_snap
 
 
 @pytest.mark.asyncio
-async def test_streaming_response_counts_decompressed_bytes(run_snapshot):
+async def test_encoded_response_is_rejected_before_gzip_bomb_body_is_consumed(
+    run_snapshot,
+):
     stream = _ChunkStream([gzip.compress(b"x" * 70_000)])
 
     async def handler(_request: httpx.Request) -> httpx.Response:
@@ -716,6 +742,7 @@ async def test_streaming_response_counts_decompressed_bytes(run_snapshot):
     with pytest.raises(PlannerOutputError) as caught:
         await planner.propose(PlannerContext(run=run_snapshot, facts={}, recent_events=[]))
     assert str(caught.value) == "invalid structured output"
+    assert stream.yielded == 0
     assert stream.closed is True
 
 
