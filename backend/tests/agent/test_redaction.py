@@ -1,6 +1,8 @@
 import json
 from math import inf, nan
 
+import pytest
+
 from app.agent.domain import FrozenJsonList, FrozenJsonObject
 from app.agent.redaction import redact_event_payload
 
@@ -151,3 +153,21 @@ def test_oversized_keys_are_hashed_capped_collision_safe_and_redacted():
     assert sensitive_long_key not in redacted
     assert payload[long_prefix] == "first"
     assert payload[sensitive_long_key] == "do-not-retain"
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("provider_raw_count", 1),
+        ("provider_token_count", 2),
+        ("raw_count_response", "[REDACTED]"),
+        ("token_count_value", "[REDACTED]"),
+        ("secret_token_count", "[REDACTED]"),
+        ("api_key_raw_count", "[REDACTED]"),
+        ("authorization_token_count", "[REDACTED]"),
+    ],
+)
+def test_metric_exemption_only_skips_terminal_metric_match(key, expected):
+    redacted, status = redact_event_payload({key: expected if expected != "[REDACTED]" else "secret"})
+    assert redacted[key] == expected
+    assert status == ("clean" if expected != "[REDACTED]" else "redacted")
