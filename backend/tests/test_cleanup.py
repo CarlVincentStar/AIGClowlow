@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -7,6 +8,7 @@ from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 
 from app.agent.artifacts import AgentArtifactStore
+from app.agent.domain import AgentEvent, AgentRunSnapshot
 from app.agent.repository import AgentRepository
 from app.config import update_runtime_settings
 from app.main import _retention_cleanup_loop, app
@@ -349,6 +351,47 @@ def test_document_delete_hooks_dedupe_and_notify_repository_and_artifacts(tmp_pa
     artifact_store.save(document)
     repository = AgentRepository(tmp_path / "agent.sqlite3")
     repository.initialize()
+    base_time = datetime.now(timezone.utc)
+    repository.create_run(
+        AgentRunSnapshot(
+            run_id="hook-run",
+            doc_id=document.doc_id,
+            goal="persist safely",
+            constraints={"language": "zh", "strength": "standard", "authorized_editable_ids": [1]},
+            budget={"max_provider_calls": 3},
+            planner="deterministic",
+            created_at=base_time,
+            updated_at=base_time,
+        )
+    )
+    repository.append_event(
+        AgentEvent(
+            run_id="hook-run",
+            sequence=1,
+            step_id="step-1",
+            event_type="run.created",
+            summary="run created",
+            created_at=base_time,
+        ),
+        expected_version=0,
+    )
+    repository.append_event(
+        AgentEvent(
+            run_id="hook-run",
+            sequence=2,
+            step_id="step-2",
+            event_type="checkpoint.requested",
+            summary="checkpoint requested",
+            payload={
+                "checkpoint_id": "cp-hook",
+                "kind": "review",
+                "reason": "Need review",
+                "allowed_resolutions": ["approve"],
+            },
+            created_at=base_time + timedelta(seconds=1),
+        ),
+        expected_version=1,
+    )
     callbacks = []
 
     def repository_hook(doc_id):
@@ -360,6 +403,11 @@ def test_document_delete_hooks_dedupe_and_notify_repository_and_artifacts(tmp_pa
     save_document(document)
 
     assert delete_document_and_tasks(document.doc_id) == (True, 0)
-    assert callbacks == [(document.doc_id, 0)]
+    assert callbacks == [(document.doc_id, 1)]
+    assert repository.get_run("hook-run") is None
+    with sqlite3.connect(tmp_path / "agent.sqlite3") as connection:
+        assert connection.execute("select count(*) from agent_runs").fetchone()[0] == 0
+        assert connection.execute("select count(*) from agent_events").fetchone()[0] == 0
+        assert connection.execute("select count(*) from agent_checkpoints").fetchone()[0] == 0
     assert not artifact_store.document_dir(document.doc_id).exists()
     clear_document_delete_hooks()
