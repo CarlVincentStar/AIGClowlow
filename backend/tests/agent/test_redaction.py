@@ -34,6 +34,8 @@ def test_sensitive_variants_are_redacted_but_safe_near_misses_are_not():
         "raw_count": 7,
         "provider_token_count": 13,
         "provider_raw_count": 8,
+        "raw_count_response": "secret raw response",
+        "token_count_value": "secret token value",
         "tokenizer": "safe",
         "secretary": "safe",
     }
@@ -47,6 +49,8 @@ def test_sensitive_variants_are_redacted_but_safe_near_misses_are_not():
     assert redacted["raw_count"] == 7
     assert redacted["provider_token_count"] == 13
     assert redacted["provider_raw_count"] == 8
+    assert redacted["raw_count_response"] == "[REDACTED]"
+    assert redacted["token_count_value"] == "[REDACTED]"
     assert redacted["tokenizer"] == "safe"
     assert redacted["secretary"] == "safe"
 

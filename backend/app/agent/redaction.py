@@ -38,7 +38,9 @@ def _sensitive_key(key: Any) -> bool:
     folded = key.casefold()
     if folded in _EXACT_SENSITIVE:
         return True
-    if folded in {"token_count", "raw_count"}:
+    if folded in {"token_count", "raw_count"} or folded.endswith(
+        ("_token_count", "_raw_count")
+    ):
         return False
     segments = folded.split("_")
     for sensitive in _SUFFIX_SENSITIVE:
@@ -46,9 +48,6 @@ def _sensitive_key(key: Any) -> bool:
         width = len(pattern)
         for index in range(len(segments) - width + 1):
             if segments[index : index + width] != pattern:
-                continue
-            following = index + width
-            if sensitive in {"token", "raw"} and following < len(segments) and segments[following] == "count":
                 continue
             return True
     # token_count and raw_count (including prefixed variants) are metrics.
