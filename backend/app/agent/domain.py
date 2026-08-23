@@ -129,6 +129,39 @@ class FrozenJsonObject(dict[str, Any]):
         return copied
 
 
+class FrozenJsonList(list[Any]):
+    """A list-shaped JSON array that rejects all in-place mutations."""
+
+    def __init__(self, values: tuple[Any, ...] | list[Any] = ()):
+        list.__init__(self, values)
+
+    @staticmethod
+    def _immutable(*_args: Any, **_kwargs: Any) -> None:
+        raise TypeError("JSON arrays are immutable")
+
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    append = _immutable
+    extend = _immutable
+    insert = _immutable
+    pop = _immutable
+    remove = _immutable
+    clear = _immutable
+    sort = _immutable
+    reverse = _immutable
+    __iadd__ = _immutable
+    __imul__ = _immutable
+
+    def copy(self) -> "FrozenJsonList":
+        return type(self)(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "FrozenJsonList":
+        copied = type(self)()
+        memo[id(self)] = copied
+        list.extend(copied, [deepcopy(value, memo) for value in self])
+        return copied
+
+
 def _freeze_json_value(value: Any) -> Any:
     if value is None or isinstance(value, (str, bool, int)):
         return value
@@ -143,7 +176,7 @@ def _freeze_json_value(value: Any) -> Any:
             {key: _freeze_json_value(item) for key, item in value.items()}
         )
     if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json_value(item) for item in value)
+        return FrozenJsonList([_freeze_json_value(item) for item in value])
     raise ValueError("value is not JSON-compatible")
 
 
@@ -279,7 +312,7 @@ class ToolResult(FrozenDomainModel):
     status: ToolResultStatus
     facts: JsonObject = Field(default_factory=FrozenJsonObject)
     evidence_refs: tuple[EvidenceRef, ...] = Field(default_factory=tuple)
-    mutations: tuple[JsonObject, ...] = Field(default_factory=tuple)
+    mutations: list[JsonObject] = Field(default_factory=FrozenJsonList)
     error: ToolError | None = None
 
     @field_validator("facts", "mutations")

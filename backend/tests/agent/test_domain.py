@@ -256,7 +256,7 @@ def test_model_copy_deep_isolates_dynamic_contract_containers():
     assert copied is not event
     assert copied.payload is not event.payload
     assert copied.payload["nested"] is not event.payload["nested"]
-    assert copied.payload["nested"]["items"] == (1,)
+    assert copied.payload["nested"]["items"] == [1]
 
 
 @pytest.mark.parametrize("value", [nan, inf, -inf])
@@ -348,7 +348,7 @@ def test_dynamic_json_containers_are_recursively_frozen_and_alias_free():
     source["nested"]["items"].append(2)
     source["nested"]["flags"]["later"] = False
     source["new"] = "outside"
-    assert event.payload["nested"]["items"] == (1,)
+    assert event.payload["nested"]["items"] == [1]
     assert event.payload["nested"]["flags"] == {"ready": True}
     assert "new" not in event.payload
     assert event.payload.get("nested")["flags"].get("ready") is True
@@ -358,8 +358,50 @@ def test_dynamic_json_containers_are_recursively_frozen_and_alias_free():
         event.payload["new"] = "blocked"
     with pytest.raises(TypeError):
         event.payload["nested"]["flags"]["ready"] = False
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         event.payload["nested"]["items"].append(2)
+
+
+def test_dynamic_json_arrays_remain_list_compatible_and_immutable():
+    decision = PlannerDecision(
+        action="call_tool",
+        tool_name="document.inspect",
+        arguments={"segment_ids": [1, 99]},
+        reason_summary="Inspect.",
+        expected_observation="Facts.",
+    )
+    segment_ids = decision.arguments["segment_ids"]
+    assert isinstance(segment_ids, list)
+    assert segment_ids == [1, 99]
+    with pytest.raises(TypeError):
+        segment_ids.append(100)
+    with pytest.raises(TypeError):
+        segment_ids[0] = 2
+
+    event = AgentEvent(
+        run_id="run-1",
+        sequence=1,
+        step_id="step-1",
+        event_type="run.created",
+        summary="Created.",
+        payload={"nested": {"ids": [1, 99]}},
+    )
+    nested_ids = event.payload["nested"]["ids"]
+    assert isinstance(nested_ids, list)
+    assert nested_ids == [1, 99]
+    with pytest.raises(TypeError):
+        nested_ids.extend([100])
+
+    result = ToolResult(status="partial", mutations=[{"segment_id": 1}])
+    assert isinstance(result.mutations, list)
+    with pytest.raises(TypeError):
+        result.mutations.append({"segment_id": 2})
+
+    encoded = decision.model_dump_json()
+    restored = PlannerDecision.model_validate_json(encoded)
+    restored_ids = restored.arguments["segment_ids"]
+    assert isinstance(restored_ids, list)
+    assert restored_ids == [1, 99]
 
 
 def test_dynamic_json_model_round_trips_through_json():
