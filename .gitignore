@@ -10,3 +10,5 @@ dist/
 *.tsbuildinfo
 *.timestamp-*.mjs
 outputs/test-fixtures/v0.5-rewrite-smoke-latest.json
+backend/data/agent_runs.sqlite3*
+backend/data/agent_artifacts/
