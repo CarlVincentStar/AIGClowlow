@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.models.rewrite import (
     ChangeDensity,
@@ -28,6 +35,69 @@ PlannerAction = Literal["call_tool", "request_human", "finish"]
 ToolResultStatus = Literal["succeeded", "partial", "rejected", "failed"]
 
 
+def _strip_text(value: Any) -> Any:
+    return value.strip() if isinstance(value, str) else value
+
+
+Identifier = Annotated[
+    str,
+    BeforeValidator(_strip_text),
+    Field(min_length=1, max_length=128),
+]
+ToolName = Annotated[
+    str,
+    BeforeValidator(_strip_text),
+    Field(min_length=1, max_length=128),
+]
+GoalText = Annotated[
+    str,
+    BeforeValidator(_strip_text),
+    Field(min_length=1, max_length=1000),
+]
+ReasonText = Annotated[
+    str,
+    BeforeValidator(_strip_text),
+    Field(min_length=1, max_length=500),
+]
+SummaryText = Annotated[
+    str,
+    BeforeValidator(_strip_text),
+    Field(min_length=1, max_length=500),
+]
+PlannerSummary = Annotated[
+    str,
+    BeforeValidator(_strip_text),
+    Field(min_length=1, max_length=240),
+]
+ResolutionText = Annotated[
+    str,
+    BeforeValidator(_strip_text),
+    Field(min_length=1, max_length=128),
+]
+EvidenceRef = Annotated[
+    str,
+    BeforeValidator(_strip_text),
+    Field(min_length=1, max_length=256),
+]
+
+
+class DomainModel(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        validate_assignment=True,
+        revalidate_instances="always",
+    )
+
+
+class FrozenDomainModel(DomainModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        validate_assignment=True,
+        revalidate_instances="always",
+    )
+
+
 def _normalize_utc_timestamp(value: datetime | None) -> datetime | None:
     if value is None:
         return None
@@ -36,7 +106,7 @@ def _normalize_utc_timestamp(value: datetime | None) -> datetime | None:
     return value.astimezone(timezone.utc)
 
 
-class RunBudget(BaseModel):
+class RunBudget(FrozenDomainModel):
     max_steps: int = Field(default=40, ge=1, le=40)
     max_planner_calls: int = Field(default=20, ge=1, le=20)
     max_replans: int = Field(default=5, ge=0, le=5)
@@ -45,7 +115,7 @@ class RunBudget(BaseModel):
     max_provider_calls: int = Field(default=1, ge=0, le=5000)
 
 
-class RunUsage(BaseModel):
+class RunUsage(DomainModel):
     steps: int = Field(default=0, ge=0)
     planner_calls: int = Field(default=0, ge=0)
     replans: int = Field(default=0, ge=0)
@@ -54,28 +124,28 @@ class RunUsage(BaseModel):
     elapsed_seconds: float = Field(default=0, ge=0)
 
 
-class RunConstraints(BaseModel):
+class RunConstraints(FrozenDomainModel):
     language: Literal["zh", "en"]
     strength: Literal["light", "standard", "strong"]
     preset: RewritePreset = "scientific_paper"
-    protected_terms: list[str] = Field(default_factory=list)
-    protected_seg_ids: list[int] = Field(default_factory=list)
-    authorized_editable_ids: list[int] = Field(default_factory=list)
+    protected_terms: tuple[str, ...] = Field(default_factory=tuple)
+    protected_seg_ids: tuple[int, ...] = Field(default_factory=tuple)
+    authorized_editable_ids: tuple[int, ...] = Field(default_factory=tuple)
     style_profile: StyleProfile = "academic_natural"
     change_density: ChangeDensity = "balanced"
     style_sample_configured: bool = False
 
     @field_validator("protected_terms")
     @classmethod
-    def _normalize_terms(cls, value: list[str]) -> list[str]:
-        return normalize_protected_terms(value)
+    def _normalize_terms(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(normalize_protected_terms(list(value)))
 
     @field_validator("protected_seg_ids", "authorized_editable_ids")
     @classmethod
-    def _unique_nonnegative_ids(cls, value: list[int]) -> list[int]:
+    def _unique_nonnegative_ids(cls, value: tuple[int, ...]) -> tuple[int, ...]:
         if any(item < 0 for item in value):
             raise ValueError("segment ids must be nonnegative")
-        return list(dict.fromkeys(value))
+        return tuple(dict.fromkeys(value))
 
     @model_validator(mode="after")
     def _scope_is_disjoint(self):
@@ -84,15 +154,13 @@ class RunConstraints(BaseModel):
         return self
 
 
-class PlannerDecision(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class PlannerDecision(FrozenDomainModel):
     schema_version: Literal["1"] = "1"
     action: PlannerAction
-    tool_name: str | None = None
+    tool_name: ToolName | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
-    reason_summary: str = Field(min_length=1, max_length=240)
-    expected_observation: str = Field(min_length=1, max_length=240)
+    reason_summary: PlannerSummary
+    expected_observation: PlannerSummary
 
     @model_validator(mode="after")
     def _control_shape(self):
@@ -105,21 +173,19 @@ class PlannerDecision(BaseModel):
         return self
 
 
-class ToolError(BaseModel):
-    code: str
-    message: str
+class ToolError(FrozenDomainModel):
+    code: Identifier
+    message: ReasonText
     retryable: bool = False
-    checkpoint_reason: str | None = None
+    checkpoint_reason: ReasonText | None = None
 
 
-class ToolResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class ToolResult(FrozenDomainModel):
     schema_version: Literal["1"] = "1"
     status: ToolResultStatus
     facts: dict[str, Any] = Field(default_factory=dict)
-    evidence_refs: list[str] = Field(default_factory=list)
-    mutations: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_refs: tuple[EvidenceRef, ...] = Field(default_factory=tuple)
+    mutations: tuple[dict[str, Any], ...] = Field(default_factory=tuple)
     error: ToolError | None = None
 
     @model_validator(mode="after")
@@ -131,19 +197,17 @@ class ToolResult(BaseModel):
         return self
 
 
-class AgentEvent(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class AgentEvent(FrozenDomainModel):
     schema_version: Literal["1"] = "1"
-    run_id: str
+    run_id: Identifier
     sequence: int = Field(ge=1)
-    step_id: str
-    event_type: str
+    step_id: Identifier
+    event_type: Identifier
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    summary: str = Field(max_length=500)
+    summary: SummaryText
     payload: dict[str, Any] = Field(default_factory=dict)
-    evidence_refs: list[str] = Field(default_factory=list)
-    idempotency_key: str | None = None
+    evidence_refs: tuple[EvidenceRef, ...] = Field(default_factory=tuple)
+    idempotency_key: Identifier | None = None
     redaction_status: Literal["clean", "redacted"] = "clean"
 
     @field_validator("created_at")
@@ -152,18 +216,18 @@ class AgentEvent(BaseModel):
         return _normalize_utc_timestamp(value)
 
 
-class Checkpoint(BaseModel):
-    checkpoint_id: str
-    kind: str
-    reason: str
-    allowed_resolutions: list[str] = Field(min_length=1)
+class Checkpoint(FrozenDomainModel):
+    checkpoint_id: Identifier
+    kind: Identifier
+    reason: ReasonText
+    allowed_resolutions: tuple[ResolutionText, ...] = Field(min_length=1)
     details: dict[str, Any] = Field(default_factory=dict)
-    resolved_as: str | None = None
+    resolved_as: ResolutionText | None = None
 
     @field_validator("allowed_resolutions")
     @classmethod
-    def _dedupe_resolutions(cls, value: list[str]) -> list[str]:
-        return list(dict.fromkeys(value))
+    def _dedupe_resolutions(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(value))
 
     @model_validator(mode="after")
     def _resolved_as_is_allowed(self):
@@ -172,29 +236,27 @@ class Checkpoint(BaseModel):
         return self
 
 
-class AgentRunSnapshot(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class AgentRunSnapshot(DomainModel):
     schema_version: Literal["1"] = "1"
-    run_id: str
-    doc_id: str
-    goal: str = Field(min_length=1, max_length=1000)
+    run_id: Identifier
+    doc_id: Identifier
+    goal: GoalText
     status: AgentRunStatus = "queued"
     constraints: RunConstraints
     budget: RunBudget
     usage: RunUsage = Field(default_factory=RunUsage)
-    planner: str
-    planner_model: str | None = None
+    planner: ToolName
+    planner_model: ToolName | None = None
     version: int = Field(default=0, ge=0)
     last_sequence: int = Field(default=0, ge=0)
     plan_revision: int = Field(default=0, ge=0)
-    current_step_id: str | None = None
-    terminal_reason: str | None = None
+    current_step_id: Identifier | None = None
+    terminal_reason: ReasonText | None = None
     open_checkpoint: Checkpoint | None = None
     pause_requested: bool = False
     cancel_requested: bool = False
-    artifact_ref: str | None = None
-    lease_owner: str | None = None
+    artifact_ref: EvidenceRef | None = None
+    lease_owner: Identifier | None = None
     lease_expires_at: datetime | None = None
     heartbeat_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

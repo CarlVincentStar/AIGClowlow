@@ -19,6 +19,19 @@ from app.config import Settings
 from app.models.rewrite import normalize_protected_terms
 
 
+def _snapshot(**overrides):
+    values = {
+        "run_id": "run-1",
+        "doc_id": "doc-1",
+        "goal": "Rewrite the document.",
+        "constraints": {"language": "en", "strength": "standard"},
+        "budget": {},
+        "planner": "deterministic",
+    }
+    values.update(overrides)
+    return AgentRunSnapshot(**values)
+
+
 def test_run_budget_has_frozen_safe_defaults():
     budget = RunBudget()
     assert budget.max_steps == 40
@@ -65,6 +78,256 @@ def test_snapshot_rejects_negative_revisions(field):
         _snapshot(**{field: -1})
 
 
+def test_nested_contracts_reject_typo_fields():
+    with pytest.raises(ValidationError):
+        _snapshot(budget={"max_step": 1})
+    with pytest.raises(ValidationError):
+        _snapshot(
+            constraints={
+                "language": "en",
+                "strength": "standard",
+                "protected_seg_id": [1],
+            }
+        )
+    with pytest.raises(ValidationError):
+        ToolResult(
+            status="partial",
+            error={"code": "partial", "message": "Incomplete.", "typo_field": True},
+        )
+
+
+def test_mutable_models_validate_assignment_and_frozen_models_do_not():
+    usage = RunUsage()
+    usage.steps = 2
+    assert usage.steps == 2
+    with pytest.raises(ValidationError):
+        usage.steps = -1
+    with pytest.raises(ValidationError):
+        usage.unknown_counter = 1
+
+    snapshot = _snapshot()
+    snapshot.version = 2
+    assert snapshot.version == 2
+    with pytest.raises(ValidationError):
+        snapshot.version = -1
+    with pytest.raises(ValidationError):
+        snapshot.unknown_state = "bad"
+
+    budget = RunBudget()
+    with pytest.raises(ValidationError):
+        budget.max_steps = 2
+    constraints = RunConstraints(
+        language="en",
+        strength="standard",
+        protected_terms=["term"],
+        protected_seg_ids=[1],
+        authorized_editable_ids=[2],
+    )
+    with pytest.raises(ValidationError):
+        constraints.protected_terms += ("new",)
+    with pytest.raises(AttributeError):
+        constraints.protected_terms.append("new")
+    planner = PlannerDecision(
+        action="finish",
+        reason_summary="Done.",
+        expected_observation="Terminal result.",
+    )
+    with pytest.raises(ValidationError):
+        planner.action = "request_human"
+    error = ToolError(code="failed", message="Failed.")
+    with pytest.raises(ValidationError):
+        error.code = "changed"
+    result = ToolResult(status="partial")
+    with pytest.raises(ValidationError):
+        result.status = "failed"
+    event = AgentEvent(
+        run_id="run-1",
+        sequence=1,
+        step_id="step-1",
+        event_type="run.created",
+        summary="Created.",
+    )
+    with pytest.raises(ValidationError):
+        event.summary = "Changed."
+    checkpoint = Checkpoint(
+        checkpoint_id="checkpoint-1",
+        kind="review",
+        reason="Review.",
+        allowed_resolutions=["approve"],
+    )
+    with pytest.raises(ValidationError):
+        checkpoint.allowed_resolutions += ("reject",)
+    with pytest.raises(AttributeError):
+        checkpoint.allowed_resolutions.append("reject")
+
+
+def test_immutable_contract_collections_dump_as_json_arrays():
+    constraints = RunConstraints(
+        language="en",
+        strength="standard",
+        protected_terms=["term"],
+        protected_seg_ids=[1, 1],
+        authorized_editable_ids=[2, 2],
+    )
+    checkpoint = Checkpoint(
+        checkpoint_id="checkpoint-1",
+        kind="review",
+        reason="Review.",
+        allowed_resolutions=["approve", "approve"],
+    )
+    assert constraints.model_dump(mode="json")["protected_terms"] == ["term"]
+    assert constraints.model_dump(mode="json")["protected_seg_ids"] == [1]
+    assert constraints.model_dump(mode="json")["authorized_editable_ids"] == [2]
+    assert checkpoint.model_dump(mode="json")["allowed_resolutions"] == ["approve"]
+    result = ToolResult(
+        status="partial",
+        evidence_refs=[" evidence-1 "],
+        mutations=[{"segment_id": 1}],
+    )
+    event = AgentEvent(
+        run_id="run-1",
+        sequence=1,
+        step_id="step-1",
+        event_type="run.created",
+        summary="Created.",
+        evidence_refs=[" evidence-1 "],
+    )
+    assert result.model_dump(mode="json")["evidence_refs"] == ["evidence-1"]
+    assert result.model_dump(mode="json")["mutations"] == [{"segment_id": 1}]
+    assert event.model_dump(mode="json")["evidence_refs"] == ["evidence-1"]
+
+
+def test_frozen_values_support_iteration_set_and_model_copy():
+    constraints = RunConstraints(
+        language="en",
+        strength="standard",
+        protected_seg_ids=[3, 1, 3],
+    )
+    assert set(constraints.protected_seg_ids) == {1, 3}
+    copied = constraints.model_copy(update={"protected_seg_ids": (4,)})
+    assert tuple(copied.protected_seg_ids) == (4,)
+    budget = RunBudget()
+    copied_budget = budget.model_copy(update={"max_steps": 20})
+    assert copied_budget.max_steps == 20
+
+
+@pytest.mark.parametrize(
+    "field", ["run_id", "doc_id", "planner", "goal", "current_step_id", "planner_model"]
+)
+def test_snapshot_identifiers_and_refs_reject_blank(field):
+    with pytest.raises(ValidationError):
+        _snapshot(**{field: "   "})
+
+
+@pytest.mark.parametrize("field", ["run_id", "step_id", "event_type", "summary"])
+def test_event_identifiers_and_summary_reject_blank(field):
+    with pytest.raises(ValidationError):
+        AgentEvent(
+            run_id="run-1" if field != "run_id" else "   ",
+            sequence=1,
+            step_id="step-1" if field != "step_id" else "   ",
+            event_type="run.created" if field != "event_type" else "   ",
+            summary="Created." if field != "summary" else "   ",
+        )
+
+
+def test_audit_strings_are_stripped_before_storage():
+    event = AgentEvent(
+        run_id=" run-1 ",
+        sequence=1,
+        step_id=" step-1 ",
+        event_type=" run.created ",
+        summary=" Created. ",
+        evidence_refs=[" evidence-1 "],
+        idempotency_key=" idem-1 ",
+    )
+    assert event.run_id == "run-1"
+    assert event.step_id == "step-1"
+    assert event.event_type == "run.created"
+    assert event.summary == "Created."
+    assert event.evidence_refs == ("evidence-1",)
+    assert event.idempotency_key == "idem-1"
+
+    checkpoint = Checkpoint(
+        checkpoint_id=" checkpoint-1 ",
+        kind=" review ",
+        reason=" Review. ",
+        allowed_resolutions=[" approve "],
+        resolved_as=" approve ",
+    )
+    assert checkpoint.checkpoint_id == "checkpoint-1"
+    assert checkpoint.kind == "review"
+    assert checkpoint.reason == "Review."
+    assert checkpoint.allowed_resolutions == ("approve",)
+    assert checkpoint.resolved_as == "approve"
+
+
+def test_optional_audit_refs_reject_blank():
+    with pytest.raises(ValidationError):
+        AgentEvent(
+            run_id="run-1",
+            sequence=1,
+            step_id="step-1",
+            event_type="run.created",
+            summary="Created.",
+            evidence_refs=["   "],
+        )
+    with pytest.raises(ValidationError):
+        AgentEvent(
+            run_id="run-1",
+            sequence=1,
+            step_id="step-1",
+            event_type="run.created",
+            summary="Created.",
+            idempotency_key="   ",
+        )
+    with pytest.raises(ValidationError):
+        _snapshot(artifact_ref="   ")
+    with pytest.raises(ValidationError):
+        _snapshot(lease_owner="   ")
+    with pytest.raises(ValidationError):
+        _snapshot(terminal_reason="   ")
+
+
+@pytest.mark.parametrize("field", ["code", "message", "checkpoint_reason"])
+def test_tool_error_strings_reject_blank(field):
+    values = {"code": "failed", "message": "Failed."}
+    values[field] = "   "
+    with pytest.raises(ValidationError):
+        ToolError(**values)
+
+
+@pytest.mark.parametrize("field", ["checkpoint_id", "kind", "reason"])
+def test_checkpoint_strings_reject_blank(field):
+    values = {
+        "checkpoint_id": "checkpoint-1",
+        "kind": "review",
+        "reason": "Review.",
+        "allowed_resolutions": ["approve"],
+    }
+    values[field] = "   "
+    with pytest.raises(ValidationError):
+        Checkpoint(**values)
+
+
+def test_checkpoint_resolutions_reject_blank_strings():
+    with pytest.raises(ValidationError):
+        Checkpoint(
+            checkpoint_id="checkpoint-1",
+            kind="review",
+            reason="Review.",
+            allowed_resolutions=["   "],
+        )
+    with pytest.raises(ValidationError):
+        Checkpoint(
+            checkpoint_id="checkpoint-1",
+            kind="review",
+            reason="Review.",
+            allowed_resolutions=["approve"],
+            resolved_as="   ",
+        )
+
+
 def test_constraints_require_authorized_scope_to_exclude_protected_ids():
     with pytest.raises(ValidationError):
         RunConstraints(
@@ -82,8 +345,8 @@ def test_segment_ids_are_nonnegative_and_deduplicated_in_stable_order():
         authorized_editable_ids=[4, 2, 4, 1],
         protected_seg_ids=[9, 7, 9],
     )
-    assert constraints.authorized_editable_ids == [4, 2, 1]
-    assert constraints.protected_seg_ids == [9, 7]
+    assert constraints.authorized_editable_ids == (4, 2, 1)
+    assert constraints.protected_seg_ids == (9, 7)
 
     with pytest.raises(ValidationError):
         RunConstraints(language="zh", strength="light", protected_seg_ids=[-1])
@@ -94,8 +357,8 @@ def test_protected_terms_use_existing_normalization_behavior():
     constraints = RunConstraints(
         language="zh", strength="standard", protected_terms=raw_terms
     )
-    assert constraints.protected_terms == normalize_protected_terms(raw_terms)
-    assert constraints.protected_terms == ["DID模型", "全要素生产率", "政策冲击"]
+    assert constraints.protected_terms == tuple(normalize_protected_terms(raw_terms))
+    assert constraints.protected_terms == ("DID模型", "全要素生产率", "政策冲击")
 
 
 def test_call_tool_requires_registered_name_and_arguments_shape():
@@ -210,19 +473,6 @@ def test_run_timestamps_are_timezone_aware():
     assert event.model_dump(mode="json")["created_at"].endswith("Z")
 
 
-def _snapshot(**overrides):
-    values = {
-        "run_id": "run-1",
-        "doc_id": "doc-1",
-        "goal": "Rewrite the document.",
-        "constraints": {"language": "en", "strength": "standard"},
-        "budget": {},
-        "planner": "deterministic",
-    }
-    values.update(overrides)
-    return AgentRunSnapshot(**values)
-
-
 @pytest.mark.parametrize(
     ("model", "field", "overrides"),
     [
@@ -288,7 +538,7 @@ def test_checkpoint_resolutions_are_nonempty_deduplicated_and_authorized():
         allowed_resolutions=["approve", "reject", "approve"],
         resolved_as="reject",
     )
-    assert checkpoint.allowed_resolutions == ["approve", "reject"]
+    assert checkpoint.allowed_resolutions == ("approve", "reject")
     assert checkpoint.resolved_as == "reject"
 
     with pytest.raises(ValidationError):
