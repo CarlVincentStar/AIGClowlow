@@ -1,7 +1,9 @@
 import json
 import os
+import socket
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -229,6 +231,31 @@ def test_first_compatibility_publication_failure_leaves_no_bundle(tmp_path, monk
     assert not list((directory / "generations").glob("generation-*"))
 
 
+def test_mirror_and_manifest_restore_double_fault_keeps_selected_generation(tmp_path, monkeypatch):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+
+    def fail_mirrors(*args, **kwargs):
+        raise OSError("mirror failure")
+
+    def fail_restore(*args, **kwargs):
+        raise RuntimeError("manifest restore failure")
+
+    monkeypatch.setattr(store, "_write_compatibility_mirrors", fail_mirrors)
+    monkeypatch.setattr(store, "_restore_manifest", fail_restore)
+    updated = _document()
+    updated.segments[0].text = "new"
+    with pytest.raises(RuntimeError, match="manifest restore failure"):
+        store.save(updated, source_bytes=b"new")
+
+    directory = store.document_dir("doc-1")
+    manifest = json.loads((directory / "current.json").read_text())
+    assert (directory / "generations" / manifest["generation"]).is_dir()
+    restored, source = store.load("doc-1")
+    assert restored.segments[0].text == "new"
+    assert source == b"new"
+
+
 def test_staging_failure_cleans_every_owned_temp(tmp_path, monkeypatch):
     store = AgentArtifactStore(tmp_path / "artifacts")
     store.save(_document(), source_bytes=b"old")
@@ -376,6 +403,34 @@ def test_delete_is_idempotent_and_deletes_directory(tmp_path):
 
     assert store.delete("doc-1") is True
     assert store.delete("doc-1") is False
+
+
+def test_delete_unlinks_fifo_socket_symlink_and_unreadable_regular(tmp_path):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document())
+    directory = store.document_dir("doc-1")
+    nested = directory / "unsafe"
+    nested.mkdir(mode=0o700)
+    os.mkfifo(nested / "fifo")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    socket_source = Path("/tmp") / f"artifact-socket-{os.getpid()}"
+    try:
+        socket_source.unlink()
+    except FileNotFoundError:
+        pass
+    sock.bind(str(socket_source))
+    os.rename(socket_source, nested / "socket")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep")
+    (nested / "link").symlink_to(outside)
+    unreadable = nested / "unreadable"
+    unreadable.write_text("private")
+    unreadable.chmod(0)
+    sock.close()
+
+    assert store.delete("doc-1") is True
+    assert not directory.exists()
+    assert outside.read_text() == "keep"
 
 
 def test_delete_expired_deletes_inactive_corrupt_metadata_and_stale_temps(tmp_path):

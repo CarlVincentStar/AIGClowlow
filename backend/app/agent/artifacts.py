@@ -312,10 +312,16 @@ class AgentArtifactStore:
             finally:
                 os.close(child_fd)
             return
-        try:
-            file_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
-        except OSError:
-            file_fd = -1
+        file_fd = -1
+        if stat.S_ISREG(initial.st_mode):
+            try:
+                file_fd = os.open(
+                    name,
+                    os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=parent_fd,
+                )
+            except OSError:
+                pass
         try:
             current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             if not _same_inode(initial, current):
@@ -482,6 +488,28 @@ class AgentArtifactStore:
             finally:
                 self._cleanup_staged(document_fd, staged)
         self._fsync_fd(document_fd)
+        if previous_manifest is None:
+            try:
+                self._read_bytes(document_fd, "current.json", missing_message="current manifest remains present")
+            except ArtifactNotFound:
+                return
+            raise ArtifactError("manifest removal could not be verified")
+        actual = self._read_bytes(document_fd, "current.json", missing_message="restored manifest is missing")
+        if actual != previous_manifest:
+            raise ArtifactError("manifest restoration could not be verified")
+        manifest = self._read_json(document_fd, "current.json", missing_message="restored manifest is missing")
+        if set(manifest) != {"doc_id", "generation"} or not isinstance(manifest.get("doc_id"), str) or _SAFE_ID.fullmatch(manifest["doc_id"]) is None or not isinstance(manifest.get("generation"), str) or _GENERATION_NAME.fullmatch(manifest["generation"]) is None:
+            raise ArtifactError("restored manifest is invalid")
+        generations_fd = self._open_child_directory(document_fd, "generations", create=False)
+        if generations_fd is None:
+            raise ArtifactError("restored manifest generation directory is missing")
+        try:
+            generation_fd = self._open_child_directory(generations_fd, manifest["generation"], create=False)
+            if generation_fd is None:
+                raise ArtifactError("restored manifest generation is missing")
+            os.close(generation_fd)
+        finally:
+            os.close(generations_fd)
 
     def _save_generation(self, document_fd: int, directory: Path, document: Document, source: bytes | None) -> None:
         generations_fd = self._open_child_directory(document_fd, "generations", create=True)
@@ -558,7 +586,25 @@ class AgentArtifactStore:
         except BaseException:
             try:
                 self._restore_manifest(document_fd, previous_manifest)
-            finally:
+            except BaseException as restore_error:
+                try:
+                    current = self._read_json(document_fd, "current.json", missing_message="current manifest is missing")
+                    if current.get("generation") != generation_name:
+                        raise ArtifactError("manifest recovery selected an unexpected generation")
+                    generations_parent = self._open_child_directory(document_fd, "generations", create=False)
+                    if generations_parent is None:
+                        raise ArtifactError("manifest recovery generation directory is missing")
+                    try:
+                        selected = self._open_child_directory(generations_parent, generation_name, create=False)
+                        if selected is None:
+                            raise ArtifactError("manifest recovery generation is missing")
+                        os.close(selected)
+                    finally:
+                        os.close(generations_parent)
+                except BaseException as verify_error:
+                    raise ArtifactError("manifest recovery could not be verified") from restore_error
+                raise
+            else:
                 try:
                     generations_parent = self._open_child_directory(document_fd, "generations", create=False)
                     if generations_parent is not None:
