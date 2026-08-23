@@ -59,6 +59,12 @@ def build_style_prompt(
     change_density: str,
     style_sample: str | None,
 ) -> str:
+    """Return the only style artifact safe to persist beyond this call.
+
+    A custom sample is reduced to bounded rhythm statistics; callers must never
+    persist or forward the raw ``style_sample`` alongside this result.
+    """
+
     profile = STYLE_GUIDANCE.get(style_profile, STYLE_GUIDANCE["academic_natural"])
     density = DENSITY_GUIDANCE.get(change_density, DENSITY_GUIDANCE["balanced"])
     parts = [profile, density]

@@ -2,20 +2,18 @@ import asyncio
 import time
 from typing import Any
 
-from tenacity import (
-    AsyncRetrying,
-    retry_if_not_exception_type,
-    stop_after_attempt,
-    wait_exponential,
-)
-
 from app.config import get_settings
 from app.models.document import Segment
-from app.models.provider import RewriteResult
 from app.providers import get_provider
-from app.services.humanizer_signals import score_rewrite_candidate
 from app.services.rewrite_plan import prepare_rewrite_run
 from app.services.section_context import section_context_for_segment
+from app.services.segment_executor import (
+    QualityCheckFailed,
+    QualityCheckRetry,
+    _candidate_count,
+    _execute_segment_with_retry,
+    rewrite_segment_with_retry,
+)
 from app.services.segment_state import mark_rewrite_done, mark_rewrite_failed
 from app.services.store import get_document, get_task
 from app.services.task_state import (
@@ -27,13 +25,10 @@ from app.services.task_state import (
     set_task_totals,
 )
 from app.services.strategy import (
-    attach_candidate_metadata,
-    audit_rewrite,
     build_rewrite_options,
-    check_quality,
     describe_prompt_source,
 )
-from app.services.usage_history import record_provider_call, record_task_status
+from app.services.usage_history import record_task_status
 
 
 def _normalized_provider(raw: str) -> str:
@@ -217,89 +212,8 @@ def _build_run_meta(
     return meta
 
 
-class QualityCheckFailed(Exception):
-    """Quality checker returned a hard fail; not retryable."""
-
-
-class QualityCheckRetry(Exception):
-    """Quality checker asked for another attempt; retryable."""
-
-
 def _quality_enabled() -> bool:
     return get_settings().rewrite_quality_check
-
-
-# v1.5 best-of-N gating. Conservative scientific-fact sections stay single
-# candidate (do-no-harm); only high-risk Chinese discursive sections get a
-# bounded best-of-N pass. Unknown sections also stay single candidate so a
-# missing/ambiguous heading never multiplies provider calls.
-CONSERVATIVE_SECTIONS = {"methods", "data", "model", "results", "robustness"}
-HIGH_REWRITE_SECTIONS = {
-    "abstract",
-    "introduction",
-    "literature_review",
-    "discussion",
-    "conclusion",
-}
-
-# Per-candidate emphasis. Passed to the provider as a read-only control hint so
-# repeated calls explore different rewrite directions instead of near-duplicates.
-CANDIDATE_GOALS = {
-    1: "句式重组优先：打破整齐连接词和套话，但保留原论点。",
-    2: "节奏自然优先：调整长短句分布，减少模板化学术连接词。",
-    3: "压缩冗余优先：去掉空泛总结和解释性膨胀，保持科研语域。",
-}
-
-def _candidate_count(
-    language: str, strength: str, section_kind: str, humanizer_profile: str | None
-) -> int:
-    if language != "zh" or strength == "light":
-        return 1
-    if section_kind in CONSERVATIVE_SECTIONS or humanizer_profile == "zh_scientific_conservative":
-        return 1
-    # Only known high-risk discursive sections get best-of-N. (An unknown
-    # section defaults to the humanized profile but is not reliably discursive,
-    # so it stays single-candidate to avoid multiplying low-value calls.)
-    if section_kind not in HIGH_REWRITE_SECTIONS:
-        return 1
-    settings = get_settings()
-    if strength == "strong":
-        return settings.rewrite_candidates_strong
-    return settings.rewrite_candidates_standard
-
-
-def _candidate_goal(candidate_index: int) -> str:
-    return CANDIDATE_GOALS.get(candidate_index, CANDIDATE_GOALS[1])
-
-
-def _segment_context(document: Any, segment: Segment, window: int = 1) -> dict[str, str]:
-    """Collect nearby segment text to give the provider coherence context.
-
-    Returns the ``window`` previous and next non-empty segment texts (clamped to
-    a few hundred characters). This is passed to the provider as read-only
-    context; it is never rewritten as output.
-    """
-    index = next(
-        (i for i, item in enumerate(document.segments) if item.seg_id == segment.seg_id),
-        -1,
-    )
-    if index < 0:
-        return {"context_before": "", "context_after": ""}
-
-    before_items = []
-    for item in document.segments[max(0, index - window):index]:
-        if item.text.strip():
-            before_items.append(item.text.strip())
-
-    after_items = []
-    for item in document.segments[index + 1:index + 1 + window]:
-        if item.text.strip():
-            after_items.append(item.text.strip())
-
-    return {
-        "context_before": "\n".join(before_items)[-500:],
-        "context_after": "\n".join(after_items)[:500],
-    }
 
 
 async def run_rewrite_task(
@@ -409,18 +323,14 @@ async def _run_rewrite_task_inner(
         async with semaphore:
             started = time.perf_counter()
             try:
-                context = {
-                    **_segment_context(document, segment),
-                    **section_context_for_segment(document, segment),
-                }
-                result = await _rewrite_with_retry(
-                    provider,
-                    segment,
-                    language,
-                    strength,
-                    context=context,
+                result = await rewrite_segment_with_retry(
+                    provider=provider,
+                    document=document,
+                    segment=segment,
+                    language=language,
+                    strength=strength,
                     preset=preset,
-                    protected_terms=protected_terms,
+                    protected_terms=protected_terms or [],
                     style_profile=style_profile,
                     change_density=change_density,
                     style_sample=style_sample,
@@ -466,204 +376,22 @@ async def _rewrite_with_retry(
     style_profile: str = "academic_natural",
     change_density: str = "balanced",
     style_sample: str | None = None,
+    style_prompt_override: str | None = None,
 ):
-    quality_on = _quality_enabled()
-    retry_hint: str | None = None
-    attempt_no = 0
+    """Backward-compatible positional wrapper for existing importers."""
 
-    async for attempt in AsyncRetrying(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=0.1, min=0.1, max=2),
-        # Retry on provider errors and quality "retry"; never retry a hard fail.
-        retry=retry_if_not_exception_type(QualityCheckFailed),
-        reraise=True,
-    ):
-        with attempt:
-            attempt_no += 1
-            # Build options fresh each attempt so a retry hint from the previous
-            # audit can be threaded into the provider call.
-            section_options = context or {}
-            section_kind = section_options.get("section_kind", "unknown")
-            options = build_rewrite_options(
-                seg_id=segment.seg_id,
-                segment_type=segment.type,
-                language=language,
-                strength=strength,
-                section_kind=section_kind,
-                source_text=segment.text,
-                preset=preset,
-                protected_terms=protected_terms or [],
-                style_profile=style_profile,
-                change_density=change_density,
-                style_sample=style_sample,
-            )
-            if retry_hint:
-                options["quality_retry_hint"] = retry_hint
-            if context:
-                options.update(context)
-
-            # v1.5 bounded best-of-N: high-risk zh discursive sections generate a
-            # few candidates with different goals; conservative/light/en/unknown
-            # stay single-candidate. The best AVAILABLE (non-fail) candidate is
-            # chosen by local AI-risk signal + quality action; hard redlines lose
-            # heavily. A "review" winner is still returned (UI asks to inspect);
-            # a "retry" winner re-raises to the outer retry loop as before.
-            candidate_count = _candidate_count(
-                language,
-                strength,
-                options.get("section_kind", "unknown"),
-                options.get("humanizer_profile"),
-            )
-            best_result: RewriteResult | None = None
-            best_report = None
-            best_score: float | None = None
-            best_candidate_index: int | None = None
-            last_rejected_report = None
-            candidate_scores: list[dict] = []
-
-            for candidate_index in range(1, candidate_count + 1):
-                candidate_options = dict(options)
-                candidate_options["candidate_index"] = candidate_index
-                candidate_options["candidate_count"] = candidate_count
-                candidate_options["candidate_goal"] = _candidate_goal(candidate_index)
-
-                try:
-                    result = await provider.rewrite(
-                        segment.text,
-                        language=language,
-                        strength=strength,
-                        options=candidate_options,
-                    )
-                    # Count each actual candidate call (not just each segment) for
-                    # the lightweight usage snapshot. ``candidate_call`` flags the
-                    # best-of-N case so the UI can show how many extra candidate
-                    # explorations happened beyond the base pass.
-                    record_provider_call(
-                        input_chars=len(segment.text or ""),
-                        output_chars=len(result.rewritten_text or ""),
-                        candidate_call=candidate_count > 1,
-                    )
-                except ValueError as exc:
-                    # ProviderA uses ValueError for malformed model outputs after
-                    # the HTTP call succeeds, for example wrapper labels, control
-                    # tag echoes, or explanation leakage. That is a bad candidate,
-                    # not a reason to skip evaluating the remaining candidates in
-                    # the same best-of-N pass.
-                    candidate_scores.append(
-                        {
-                            "candidate_index": candidate_index,
-                            "score": -100.0,
-                            "action": "fail",
-                            "risk_before": None,
-                            "risk_after": None,
-                            "risk_delta": None,
-                            "changed_ratio": 0.0,
-                            "issues": [str(exc)[:240]],
-                            "integrity_status": "not_checked",
-                        }
-                    )
-                    continue
-
-                checker_outcome = None
-                if quality_on:
-                    checker_outcome = check_quality(
-                        segment.text,
-                        result.rewritten_text,
-                        language=language,
-                        strength=strength,
-                    )
-
-                report = audit_rewrite(
-                    segment.text,
-                    result.rewritten_text,
-                    language=language,
-                    strength=strength,
-                    attempts=attempt_no,
-                    checker_outcome=checker_outcome,
-                    section_kind=options.get("section_kind", "unknown"),
-                    humanizer_profile=options.get("humanizer_profile"),
-                    protected_terms=options.get("protected_terms", []),
-                    evidence_level=(
-                        "demo" if result.provider.lower() == "mock" else "local_heuristic"
-                    ),
-                )
-                signal_score = score_rewrite_candidate(
-                    segment.text,
-                    result.rewritten_text,
-                    section_kind=options.get("section_kind", "unknown"),
-                    strength=strength,
-                    hard_issue_count=sum(
-                        [len(report.integrity_issues), int(report.action == "fail")]
-                    ),
-                )
-                action_penalty = {"pass": 0, "review": -8, "retry": -25, "fail": -100}.get(
-                    report.action, -25
-                )
-                # Demo mode still needs deterministic internal candidate
-                # selection, but that private ranking must never be exposed as
-                # a quality score.
-                audit_selection_score = (
-                    report.overall_score if report.overall_score is not None else 100.0
-                )
-                final_score = signal_score.score + action_penalty + audit_selection_score / 20
-                is_demo = report.evidence_level == "demo"
-                candidate_scores.append(
-                    {
-                        "candidate_index": candidate_index,
-                        "score": None if is_demo else round(final_score, 2),
-                        "action": report.action,
-                        "risk_before": report.risk_before,
-                        "risk_after": report.risk_after,
-                        "risk_delta": report.risk_delta,
-                        "changed_ratio": report.changed_ratio,
-                        "issues": report.issues[:3],
-                        "integrity_status": report.integrity_status,
-                        "evidence_level": report.evidence_level,
-                        "meaning_check_status": report.meaning_check_status,
-                    }
-                )
-
-                if report.integrity_status == "failed":
-                    last_rejected_report = report
-                    continue
-
-                if report.action != "fail" and (
-                    best_score is None or final_score > best_score
-                ):
-                    best_result = result
-                    best_report = report
-                    best_score = final_score
-                    best_candidate_index = candidate_index
-
-            if best_result is None or best_report is None:
-                if last_rejected_report is not None:
-                    segment.quality_report = attach_candidate_metadata(
-                        last_rejected_report,
-                        selected_candidate=None,
-                        candidate_count=candidate_count,
-                        candidate_scores=candidate_scores,
-                    )
-                    retry_hint = last_rejected_report.retry_hint
-                    raise QualityCheckRetry(_quality_message(last_rejected_report))
-                failed_score = candidate_scores[-1] if candidate_scores else {}
-                raise QualityCheckFailed(
-                    str(failed_score.get("issues") or "所有候选均未通过质量检查")
-                )
-
-            best_report = attach_candidate_metadata(
-                best_report,
-                selected_candidate=best_candidate_index or 1,
-                candidate_count=candidate_count,
-                candidate_scores=candidate_scores,
-            )
-            segment.quality_report = best_report
-
-            if best_report.action == "retry":
-                retry_hint = best_report.retry_hint
-                raise QualityCheckRetry(_quality_message(best_report))
-            return best_result
-
-
-def _quality_message(outcome: Any) -> str:
-    hint = getattr(outcome, "retry_hint", "") or "原意保持或可读性未达标"
-    return f"质量检查未通过：{hint}"
+    return await _execute_segment_with_retry(
+        provider=provider,
+        segment=segment,
+        language=language,
+        strength=strength,
+        context=context,
+        preset=preset,
+        protected_terms=protected_terms or [],
+        style_profile=style_profile,
+        change_density=change_density,
+        style_sample=style_sample,
+        style_prompt_override=style_prompt_override,
+        quality_enabled=_quality_enabled(),
+        candidate_count_selector=_candidate_count,
+    )

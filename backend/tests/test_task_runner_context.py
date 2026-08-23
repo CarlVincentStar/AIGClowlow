@@ -2,6 +2,7 @@ import pytest
 
 from app.models.document import Document, Segment
 from app.models.provider import RewriteResult
+from app.services.segment_executor import rewrite_segment_with_retry
 from app.services.store import DOCUMENTS, TASKS
 from app.services.task_runner import run_rewrite_task
 
@@ -51,6 +52,46 @@ async def test_task_runner_passes_neighbor_context(monkeypatch):
     assert "下一段进入方法" in options["context_after"]
     # Context is provided to the provider but is never emitted as a rewrite.
     assert "改写：当前段需要改写。" == DOCUMENTS["doc-context"].segments[2].rewritten
+
+
+@pytest.mark.asyncio
+async def test_public_segment_executor_builds_neighbor_and_section_context(monkeypatch):
+    monkeypatch.setenv("REWRITE_QUALITY_CHECK", "false")
+    provider = CapturingProvider()
+    segment = Segment(seg_id=2, type="paragraph", text="当前段需要改写。")
+    document = Document(
+        doc_id="doc-public-context",
+        filename="paper.txt",
+        language="zh",
+        segments=[
+            Segment(seg_id=0, type="heading", level=1, text="文献综述"),
+            Segment(seg_id=1, type="paragraph", text="上一段介绍问题来源。"),
+            segment,
+            Segment(seg_id=3, type="paragraph", text="下一段进入方法。"),
+        ],
+    )
+
+    result = await rewrite_segment_with_retry(
+        provider=provider,
+        document=document,
+        segment=segment,
+        language="zh",
+        strength="light",
+        preset="scientific_paper",
+        protected_terms=[],
+        style_profile="academic_natural",
+        change_density="balanced",
+        style_sample=None,
+    )
+
+    options = provider.options_by_text[segment.text]
+    assert "上一段介绍问题来源" in options["context_before"]
+    assert "下一段进入方法" in options["context_after"]
+    assert options["section_kind"] == "literature_review"
+    assert options["section_heading"] == "文献综述"
+    assert result.rewritten_text == "改写：当前段需要改写。"
+    assert segment.status == "pending"
+    assert segment.rewritten is None
 
 
 @pytest.mark.asyncio

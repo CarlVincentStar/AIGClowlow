@@ -1,0 +1,310 @@
+"""Bounded candidate generation, quality classification, and retry tools."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+
+from app.agent.domain import ToolResult
+from app.models.document import Segment
+from app.services.segment_executor import (
+    ProviderCallBudgetExhausted,
+    ProviderCallCancelled,
+)
+from app.services.segment_state import (
+    mark_rewrite_done,
+    mark_rewrite_failed,
+    mark_rewrite_started,
+)
+
+from .contracts import (
+    GenerateCandidatesInput,
+    RetrySegmentsInput,
+    SegmentIdsInput,
+    ToolContext,
+    rejected,
+    tool_error,
+)
+from .document import authorize_scope
+
+
+@dataclass(frozen=True)
+class _ExecutionOutcome:
+    segment_id: int
+    succeeded: bool
+    error_code: str | None = None
+
+
+def _segment_map(context: ToolContext) -> dict[int, Segment]:
+    result: dict[int, Segment] = {}
+    for segment in context.document.segments:
+        if segment.seg_id in result:
+            raise ValueError("document contains duplicate segment ids")
+        result[segment.seg_id] = segment
+    return result
+
+
+def _evidence_ref(context: ToolContext, segment: Segment) -> str:
+    level = segment.quality_report.evidence_level if segment.quality_report else "missing"
+    return f"quality/{context.document.doc_id}/segment-{segment.seg_id}/{level}-v1"
+
+
+def _classify(segments: list[Segment]) -> dict[str, list[int]]:
+    groups = {
+        "hard_failure_ids": [],
+        "retryable_ids": [],
+        "review_ids": [],
+        "passed_ids": [],
+    }
+    for segment in segments:
+        report = segment.quality_report
+        if report is not None and (
+            report.integrity_status == "failed" or report.action == "fail"
+        ):
+            groups["hard_failure_ids"].append(segment.seg_id)
+        elif segment.status == "failed" or (
+            report is not None and report.action == "retry"
+        ):
+            groups["retryable_ids"].append(segment.seg_id)
+        elif report is None or report.evidence_level == "demo" or report.action == "review":
+            groups["review_ids"].append(segment.seg_id)
+        elif report.action == "pass" and segment.status == "done":
+            groups["passed_ids"].append(segment.seg_id)
+        else:
+            groups["review_ids"].append(segment.seg_id)
+    return groups
+
+
+async def _execute_one(context: ToolContext, segment: Segment) -> _ExecutionOutcome:
+    async with context.semaphore:
+        mark_rewrite_started(segment)
+        try:
+            result = await context.segment_executor(
+                provider=context.provider,
+                document=context.document,
+                segment=segment,
+                language=context.run.constraints.language,
+                strength=context.run.constraints.strength,
+                preset=context.run.constraints.preset,
+                protected_terms=list(context.run.constraints.protected_terms),
+                style_profile=context.run.constraints.style_profile,
+                change_density=context.run.constraints.change_density,
+                style_sample=None,
+                style_prompt_override=context.style_prompt_override,
+                before_provider_call=context.before_provider_call,
+            )
+            mark_rewrite_done(segment, result.rewritten_text)
+            return _ExecutionOutcome(segment.seg_id, True)
+        except ProviderCallBudgetExhausted:
+            mark_rewrite_failed(segment, "provider call budget exhausted")
+            return _ExecutionOutcome(segment.seg_id, False, "provider_budget_exhausted")
+        except ProviderCallCancelled:
+            mark_rewrite_failed(segment, "provider call cancelled")
+            return _ExecutionOutcome(segment.seg_id, False, "provider_call_cancelled")
+        except asyncio.CancelledError:
+            mark_rewrite_failed(segment, "segment rewrite cancelled")
+            raise
+        except Exception:
+            mark_rewrite_failed(segment, "segment rewrite failed")
+            return _ExecutionOutcome(segment.seg_id, False, "segment_execution_failed")
+
+
+def _execution_result(
+    *,
+    context: ToolContext,
+    requested_ids: list[int],
+    outcomes: list[_ExecutionOutcome],
+    retry: bool,
+    candidate_count: int,
+) -> ToolResult:
+    succeeded = [item.segment_id for item in outcomes if item.succeeded]
+    failed = [item.segment_id for item in outcomes if not item.succeeded]
+    errors = [item.error_code for item in outcomes if item.error_code]
+    segments_by_id = _segment_map(context)
+    requested_segments = [segments_by_id[segment_id] for segment_id in requested_ids]
+    evidence_refs = tuple(
+        _evidence_ref(context, segment)
+        for segment in requested_segments
+        if segment.quality_report is not None
+    )
+    mutations = [
+        {
+            "entity": "segment",
+            "id": segment.seg_id,
+            "status": segment.status,
+        }
+        for segment in requested_segments
+    ]
+
+    try:
+        context.artifact_store.save(context.document)
+    except Exception:
+        return ToolResult(
+            status="failed",
+            facts={},
+            mutations=mutations,
+            error=tool_error(
+                "artifact_persistence_failed",
+                "document artifact could not be persisted",
+                checkpoint_reason="storage_failure",
+            ),
+        )
+
+    if retry:
+        facts = {
+            "retried_ids": requested_ids,
+            "retried_count": len(succeeded),
+            "failed_count": len(failed),
+            **_classify(requested_segments),
+        }
+    else:
+        facts = {
+            "generated_ids": requested_ids,
+            "generated_count": len(succeeded),
+            "failed_ids": failed,
+            "failed_count": len(failed),
+            "candidate_count": candidate_count,
+        }
+
+    if not failed:
+        return ToolResult(
+            status="succeeded",
+            facts=facts,
+            evidence_refs=evidence_refs,
+            mutations=mutations,
+        )
+
+    code = errors[0] if errors else "segment_execution_failed"
+    messages = {
+        "provider_budget_exhausted": "provider call budget is exhausted",
+        "provider_call_cancelled": "provider call was cancelled",
+        "segment_execution_failed": "one or more segment rewrites failed",
+    }
+    return ToolResult(
+        status="failed" if not succeeded else "partial",
+        facts=facts,
+        evidence_refs=evidence_refs,
+        mutations=mutations,
+        error=tool_error(
+            code,
+            messages.get(code, "one or more segment rewrites failed"),
+            retryable=code != "provider_call_cancelled",
+            checkpoint_reason=(
+                "provider_budget_exhausted"
+                if code == "provider_budget_exhausted"
+                else "provider_failure"
+            ),
+        ),
+    )
+
+
+class GenerateCandidatesTool:
+    name = "rewrite.generate_candidates"
+    input_model = GenerateCandidatesInput
+
+    async def execute(
+        self, arguments: GenerateCandidatesInput, context: ToolContext
+    ) -> ToolResult:
+        refusal = authorize_scope(arguments.segment_ids, context)
+        if refusal is not None:
+            return refusal
+        if arguments.candidate_count != context.candidate_count:
+            return rejected(
+                "invalid_arguments", "candidate count does not match server configuration"
+            )
+        try:
+            by_id = _segment_map(context)
+        except ValueError:
+            return rejected("document_scope_mismatch", "document scope does not match the run")
+        outcomes = await asyncio.gather(
+            *(_execute_one(context, by_id[segment_id]) for segment_id in arguments.segment_ids)
+        )
+        return _execution_result(
+            context=context,
+            requested_ids=arguments.segment_ids,
+            outcomes=outcomes,
+            retry=False,
+            candidate_count=arguments.candidate_count,
+        )
+
+
+class EvaluateQualityTool:
+    name = "quality.evaluate"
+    input_model = SegmentIdsInput
+
+    async def execute(self, arguments: SegmentIdsInput, context: ToolContext) -> ToolResult:
+        refusal = authorize_scope(arguments.segment_ids, context)
+        if refusal is not None:
+            return refusal
+        try:
+            by_id = _segment_map(context)
+        except ValueError:
+            return rejected("document_scope_mismatch", "document scope does not match the run")
+        segments = [by_id[segment_id] for segment_id in arguments.segment_ids]
+        facts = {
+            "evaluated_ids": arguments.segment_ids,
+            "evaluated_count": len(arguments.segment_ids),
+            **_classify(segments),
+        }
+        return ToolResult(
+            status="succeeded",
+            facts=facts,
+            evidence_refs=tuple(
+                _evidence_ref(context, segment)
+                for segment in segments
+                if segment.quality_report is not None
+            ),
+        )
+
+
+class RetrySegmentsTool:
+    name = "rewrite.retry_segments"
+    input_model = RetrySegmentsInput
+
+    async def execute(self, arguments: RetrySegmentsInput, context: ToolContext) -> ToolResult:
+        refusal = authorize_scope(arguments.segment_ids, context)
+        if refusal is not None:
+            return refusal
+        candidate_count = (
+            context.candidate_count
+            if arguments.candidate_count is None
+            else arguments.candidate_count
+        )
+        if candidate_count != context.candidate_count:
+            return rejected(
+                "invalid_arguments", "candidate count does not match server configuration"
+            )
+        try:
+            by_id = _segment_map(context)
+        except ValueError:
+            return rejected("document_scope_mismatch", "document scope does not match the run")
+        segments = [by_id[segment_id] for segment_id in arguments.segment_ids]
+        if any(
+            segment.status != "failed"
+            and not (
+                segment.quality_report is not None
+                and segment.quality_report.action == "retry"
+            )
+            for segment in segments
+        ):
+            return rejected(
+                "retry_not_allowed", "retry is limited to failed or retryable segments"
+            )
+
+        outcomes = await asyncio.gather(
+            *(_execute_one(context, segment) for segment in segments)
+        )
+        return _execution_result(
+            context=context,
+            requested_ids=arguments.segment_ids,
+            outcomes=outcomes,
+            retry=True,
+            candidate_count=candidate_count,
+        )
+
+
+__all__ = [
+    "EvaluateQualityTool",
+    "GenerateCandidatesTool",
+    "RetrySegmentsTool",
+]

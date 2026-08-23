@@ -12,6 +12,7 @@ import pytest
 
 from app.models.document import Document, Segment
 from app.models.provider import RewriteResult
+from app.services.segment_executor import rewrite_segment_with_retry
 from app.services.store import DOCUMENTS, TASKS
 from app.services.task_runner import run_rewrite_task
 
@@ -176,3 +177,199 @@ async def test_candidate_value_error_does_not_block_later_candidates(monkeypatch
     assert segment.quality_report.candidate_scores[0]["candidate_index"] == 1
     assert segment.quality_report.candidate_scores[0]["action"] == "fail"
     assert "wrapper" in "；".join(segment.quality_report.candidate_scores[0]["issues"])
+
+
+@pytest.mark.asyncio
+async def test_candidate_validation_error_is_sanitized_before_quality_artifact(monkeypatch):
+    secret = "api-key-secret-provider-body"
+
+    class Provider:
+        def __init__(self):
+            self.calls = 0
+
+        async def rewrite(self, text, language, strength, options):
+            self.calls += 1
+            if self.calls == 1:
+                raise ValueError(secret)
+            return RewriteResult(
+                rewritten_text="围绕这一方法，现有研究更关注它在不同样本中的适用边界。",
+                raw={},
+                provider="candidate",
+            )
+
+    monkeypatch.setenv("REWRITE_CANDIDATES_STRONG", "2")
+    monkeypatch.setenv("REWRITE_QUALITY_CHECK", "false")
+    get_settings.cache_clear()
+    provider = Provider()
+    segment = Segment(
+        seg_id=1,
+        type="paragraph",
+        text="首先，该方法具有重要意义。其次，该机制具有重要作用。",
+    )
+    document = Document(
+        doc_id="doc-sanitized-candidate",
+        filename="paper.txt",
+        language="zh",
+        segments=[
+            Segment(seg_id=0, type="heading", level=1, text="文献综述"),
+            segment,
+        ],
+    )
+
+    await rewrite_segment_with_retry(
+        provider=provider,
+        document=document,
+        segment=segment,
+        language="zh",
+        strength="strong",
+        preset="scientific_paper",
+        protected_terms=[],
+        style_profile="academic_natural",
+        change_density="balanced",
+        style_sample=None,
+    )
+
+    assert segment.quality_report is not None
+    assert secret not in str(segment.quality_report.model_dump())
+    assert segment.quality_report.candidate_scores[0]["issues"] == [
+        "provider output was invalid"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_public_segment_executor_preserves_best_of_n_selection(monkeypatch):
+    monkeypatch.setenv("REWRITE_CANDIDATES_STRONG", "2")
+    monkeypatch.setenv("REWRITE_QUALITY_CHECK", "false")
+    get_settings.cache_clear()
+
+    provider = CandidateProvider()
+    segment = Segment(
+        seg_id=1,
+        type="paragraph",
+        text="首先，该方法具有重要意义。其次，该机制具有重要作用。",
+    )
+    document = Document(
+        doc_id="doc-public-candidates",
+        filename="paper.txt",
+        language="zh",
+        segments=[
+            Segment(seg_id=0, type="heading", level=1, text="文献综述"),
+            segment,
+        ],
+    )
+
+    result = await rewrite_segment_with_retry(
+        provider=provider,
+        document=document,
+        segment=segment,
+        language="zh",
+        strength="strong",
+        preset="scientific_paper",
+        protected_terms=[],
+        style_profile="academic_natural",
+        change_density="balanced",
+        style_sample=None,
+    )
+
+    assert result.rewritten_text.startswith("围绕这一方法")
+    assert [options["candidate_index"] for options in provider.options_seen] == [1, 2]
+    assert segment.quality_report is not None
+    assert segment.quality_report.selected_candidate == 2
+    assert segment.quality_report.candidate_count == 2
+    assert len(segment.quality_report.candidate_scores) == 2
+
+
+class RetryHintProvider:
+    def __init__(self):
+        self.options_seen = []
+
+    async def rewrite(self, text, language, strength, options):
+        self.options_seen.append(dict(options))
+        if len(self.options_seen) == 1:
+            return RewriteResult(rewritten_text=text, raw={}, provider="candidate")
+        return RewriteResult(
+            rewritten_text="采用固定效应估计后，变量之间的关系得到识别。",
+            raw={},
+            provider="candidate",
+        )
+
+
+@pytest.mark.asyncio
+async def test_public_segment_executor_threads_retry_hint(monkeypatch):
+    monkeypatch.setenv("REWRITE_QUALITY_CHECK", "false")
+    get_settings.cache_clear()
+    provider = RetryHintProvider()
+    segment = Segment(
+        seg_id=1,
+        type="paragraph",
+        text="本文采用固定效应模型估计变量之间的关系。",
+    )
+    document = Document(
+        doc_id="doc-public-retry",
+        filename="paper.txt",
+        language="zh",
+        segments=[
+            Segment(seg_id=0, type="heading", level=1, text="研究方法"),
+            segment,
+        ],
+    )
+
+    result = await rewrite_segment_with_retry(
+        provider=provider,
+        document=document,
+        segment=segment,
+        language="zh",
+        strength="standard",
+        preset="scientific_paper",
+        protected_terms=[],
+        style_profile="academic_natural",
+        change_density="balanced",
+        style_sample=None,
+    )
+
+    assert result.rewritten_text.startswith("采用固定效应估计后")
+    assert len(provider.options_seen) == 2
+    assert "quality_retry_hint" not in provider.options_seen[0]
+    assert provider.options_seen[1]["quality_retry_hint"]
+    assert segment.quality_report is not None
+    assert segment.quality_report.attempts == 2
+
+
+class AlwaysFailingProvider:
+    def __init__(self):
+        self.calls = 0
+
+    async def rewrite(self, text, language, strength, options):
+        self.calls += 1
+        raise RuntimeError("provider unavailable")
+
+
+@pytest.mark.asyncio
+async def test_public_segment_executor_preserves_three_attempt_failure(monkeypatch):
+    monkeypatch.setenv("REWRITE_QUALITY_CHECK", "false")
+    get_settings.cache_clear()
+    provider = AlwaysFailingProvider()
+    segment = Segment(seg_id=1, type="paragraph", text="待改写内容。")
+    document = Document(
+        doc_id="doc-public-failure",
+        filename="paper.txt",
+        language="zh",
+        segments=[segment],
+    )
+
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        await rewrite_segment_with_retry(
+            provider=provider,
+            document=document,
+            segment=segment,
+            language="zh",
+            strength="standard",
+            preset="scientific_paper",
+            protected_terms=[],
+            style_profile="academic_natural",
+            change_density="balanced",
+            style_sample=None,
+        )
+
+    assert provider.calls == 3
+    assert segment.quality_report is None

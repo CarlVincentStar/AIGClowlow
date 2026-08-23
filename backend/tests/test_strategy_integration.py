@@ -6,7 +6,9 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.models.provider import RewriteResult
+from app.providers.provider_a import build_user_message
 from app.services.integrity import IntegrityStatus, check_integrity
+from app.services.style_controls import build_style_prompt
 from app.services.strategy import (
     audit_rewrite,
     build_rewrite_options,
@@ -79,6 +81,42 @@ def test_rewrite_options_include_preset_and_protected_terms():
     assert "DID模型" in options["system_prompt"]
     assert "政策冲击" in options["system_prompt"]
     assert "逐字保留" in options["system_prompt"]
+
+
+def test_distilled_style_override_matches_legacy_memory_path_and_ignores_raw_sample():
+    source_sample = "这是原始样例。这个句子稍微长一些，用来形成稳定的节奏指纹。"
+    poison_sample = "RAW-STYLE-SECRET-MUST-BE-IGNORED"
+    distilled = build_style_prompt("custom", "balanced", source_sample)
+
+    legacy = build_rewrite_options(
+        seg_id=1,
+        segment_type="paragraph",
+        language="zh",
+        strength="standard",
+        style_profile="custom",
+        change_density="balanced",
+        style_sample=source_sample,
+    )
+    recovered = build_rewrite_options(
+        seg_id=1,
+        segment_type="paragraph",
+        language="zh",
+        strength="standard",
+        style_profile="custom",
+        change_density="balanced",
+        style_sample=poison_sample,
+        style_prompt_override=distilled,
+    )
+
+    assert recovered["system_prompt"] == legacy["system_prompt"]
+    assert recovered["style_sample_configured"] is True
+    assert poison_sample not in str(recovered)
+    assert poison_sample not in build_user_message(
+        "当前段落。",
+        language="zh",
+        strength="standard",
+        options=recovered,
+    )
 
 
 def test_rewrite_options_include_style_controls_without_raw_sample():

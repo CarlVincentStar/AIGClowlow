@@ -31,3 +31,13 @@ def test_normalize_style_sample_strips_empty_and_caps_length():
     assert normalize_style_sample("   ") is None
     assert normalize_style_sample("  abc  ") == "abc"
     assert len(normalize_style_sample("x" * 2000)) == 1500
+
+
+def test_build_style_prompt_is_the_only_durable_custom_style_artifact():
+    sample = "这是只允许在内存中出现的原始风格样例。句子长短交替。"
+
+    durable = build_style_prompt("custom", "balanced", sample)
+
+    assert sample not in durable
+    assert durable.count("自定义风格样例特征") == 1
+    assert durable.endswith("硬性边界：不新增事实、案例、数据、作者、引用、实验结果或结论。")

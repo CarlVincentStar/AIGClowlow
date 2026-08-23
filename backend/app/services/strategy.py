@@ -242,6 +242,7 @@ def _build_user_control_prompt(
     style_profile: str = "academic_natural",
     change_density: str = "balanced",
     style_sample: str | None = None,
+    style_prompt_override: str | None = None,
 ) -> str:
     parts: list[str] = []
     preset_guidance = PRESET_GUIDANCE.get(preset)
@@ -256,11 +257,13 @@ def _build_user_control_prompt(
     # v1.7 expression-style controls. Appended AFTER preset/term guidance. Only a
     # distilled fingerprint of any custom sample is included (the raw sample never
     # reaches the prompt); this is purely a register/density instruction.
-    style_prompt = build_style_prompt(
-        style_profile=style_profile,
-        change_density=change_density,
-        style_sample=style_sample,
-    )
+    style_prompt = (style_prompt_override or "").strip()
+    if not style_prompt:
+        style_prompt = build_style_prompt(
+            style_profile=style_profile,
+            change_density=change_density,
+            style_sample=style_sample,
+        )
     if style_prompt:
         parts.append(style_prompt)
     return "\n".join(parts).strip()
@@ -302,6 +305,7 @@ def build_rewrite_options(
     style_profile: str = "academic_natural",
     change_density: str = "balanced",
     style_sample: str | None = None,
+    style_prompt_override: str | None = None,
 ) -> dict:
     requested_strategy_strength = map_strength_for_strategy(strength)
     profiles = PROMPT_PROFILE.get(language, PROMPT_PROFILE["zh"])
@@ -332,9 +336,18 @@ def build_rewrite_options(
         style_profile=style_profile,
         change_density=change_density,
         style_sample=style_sample,
+        style_prompt_override=style_prompt_override,
     )
     if user_control_prompt:
         system_prompt = f"{system_prompt}\n\n### User Controls\n{user_control_prompt}"
+
+    if style_prompt_override:
+        style_sample_configured = (
+            style_profile == "custom"
+            and "自定义风格样例特征" in style_prompt_override
+        )
+    else:
+        style_sample_configured = bool(normalize_style_sample(style_sample))
 
     return {
         "seg_id": seg_id,
@@ -361,7 +374,7 @@ def build_rewrite_options(
         "change_density": change_density,
         # Only a boolean flag is exposed downstream; the raw sample never leaves
         # this call (it is distilled into the system prompt fingerprint above).
-        "style_sample_configured": bool(normalize_style_sample(style_sample)),
+        "style_sample_configured": style_sample_configured,
     }
 
 
