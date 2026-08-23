@@ -47,6 +47,11 @@ class InspectDocumentTool:
             for segment in context.document.segments
             if segment.seg_id in protected
         ]
+        heading_ids = [
+            segment.seg_id
+            for segment in context.document.segments
+            if segment.type == "heading"
+        ]
         return ToolResult(
             status="succeeded",
             facts={
@@ -55,6 +60,9 @@ class InspectDocumentTool:
                 "protected_count": len(protected_ordered),
                 "editable_ids": editable,
                 "protected_seg_ids": protected_ordered,
+                "heading_ids": heading_ids,
+                "heading_count": len(heading_ids),
+                "language": context.run.constraints.language,
                 "style_sample_configured": context.run.constraints.style_sample_configured,
             },
         )

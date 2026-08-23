@@ -190,8 +190,15 @@ async def rewrite_segment_with_retry(
     style_sample: str | None,
     style_prompt_override: str | None = None,
     before_provider_call: ProviderCallGate | Callable[[], Awaitable[None]] | None = None,
+    candidate_count_override: int | None = None,
 ) -> RewriteResult:
-    """Attach only quality evidence and return the selected rewrite result."""
+    """Attach only quality evidence and return the selected rewrite result.
+
+    ``candidate_count_override`` is the agent run's frozen upper bound. Legacy
+    callers omit it and retain the section-aware live configuration selector.
+    Both paths still force one candidate for conservative, unknown, and light
+    rewrites.
+    """
 
     context = {
         **_segment_context(document, segment),
@@ -210,6 +217,7 @@ async def rewrite_segment_with_retry(
         style_sample=style_sample,
         style_prompt_override=style_prompt_override,
         before_provider_call=before_provider_call,
+        candidate_count_override=candidate_count_override,
     )
 
 
@@ -227,12 +235,18 @@ async def _execute_segment_with_retry(
     style_sample: str | None,
     style_prompt_override: str | None = None,
     before_provider_call: ProviderCallGate | Callable[[], Awaitable[None]] | None = None,
+    candidate_count_override: int | None = None,
     quality_enabled: bool | None = None,
     candidate_count_selector: Callable[[str, str, str, str | None], int] | None = None,
 ) -> RewriteResult:
     """Compatibility seam used by the legacy positional wrapper."""
 
     quality_on = _quality_enabled() if quality_enabled is None else quality_enabled
+    if candidate_count_override is not None and (
+        type(candidate_count_override) is not int
+        or not 1 <= candidate_count_override <= 3
+    ):
+        raise ValueError("candidate_count_override must be between one and three")
     select_candidate_count = candidate_count_selector or _candidate_count
     gate = before_provider_call or _noop_provider_call_gate
     retry_hint: str | None = None
@@ -267,12 +281,25 @@ async def _execute_segment_with_retry(
             if context:
                 options.update(context)
 
-            candidate_count = select_candidate_count(
-                language,
-                strength,
-                options.get("section_kind", "unknown"),
-                options.get("humanizer_profile"),
-            )
+            section_kind = options.get("section_kind", "unknown")
+            humanizer_profile = options.get("humanizer_profile")
+            if candidate_count_override is None:
+                candidate_count = select_candidate_count(
+                    language,
+                    strength,
+                    section_kind,
+                    humanizer_profile,
+                )
+            elif (
+                language != "zh"
+                or strength == "light"
+                or section_kind in CONSERVATIVE_SECTIONS
+                or humanizer_profile == "zh_scientific_conservative"
+                or section_kind not in HIGH_REWRITE_SECTIONS
+            ):
+                candidate_count = 1
+            else:
+                candidate_count = candidate_count_override
             best_result: RewriteResult | None = None
             best_report = None
             best_score: float | None = None

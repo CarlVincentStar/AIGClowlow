@@ -49,7 +49,9 @@ _EVENT_SUMMARIES = {
     "run.failed": "Run failed.",
 }
 _FACT_ID_FIELDS = {
-    "document.inspect": frozenset({"editable_ids", "protected_seg_ids"}),
+    "document.inspect": frozenset(
+        {"editable_ids", "protected_seg_ids", "heading_ids"}
+    ),
     "diagnostics.run": frozenset(
         {"recommended_scope", "hard_failure_ids", "review_ids"}
     ),
@@ -76,7 +78,7 @@ _FACT_ID_FIELDS = {
 }
 _FACT_COUNT_FIELDS = {
     "document.inspect": frozenset(
-        {"segment_count", "editable_count", "protected_count"}
+        {"segment_count", "editable_count", "protected_count", "heading_count"}
     ),
     "diagnostics.run": frozenset({"finding_count"}),
     "rewrite.propose_scope": frozenset({"proposed_count"}),
@@ -358,6 +360,7 @@ def _public_constraints(context: PlannerContext) -> dict[str, Any]:
     return {
         "language": constraints.language,
         "strength": constraints.strength,
+        "candidate_count": constraints.candidate_count,
         "preset": constraints.preset,
         "protected_term_count": len(constraints.protected_terms),
         "protected_seg_ids": list(constraints.protected_seg_ids),

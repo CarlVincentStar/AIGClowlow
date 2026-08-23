@@ -70,6 +70,27 @@ def test_repository_persists_snapshot_and_ordered_events(tmp_path):
     assert [item.sequence for item in reopened.list_events("run-1")] == [1]
 
 
+def test_repository_roundtrip_preserves_frozen_candidate_count(tmp_path):
+    path = tmp_path / "agent.sqlite3"
+    repo = AgentRepository(path)
+    repo.initialize()
+    repo.create_run(
+        make_run(
+            constraints={
+                "language": "zh",
+                "strength": "strong",
+                "candidate_count": 2,
+                "authorized_editable_ids": [1],
+            }
+        )
+    )
+
+    reopened = AgentRepository(path)
+    restored = reopened.get_run("run-1")
+
+    assert restored.constraints.candidate_count == 2
+
+
 def test_initialize_creates_exact_schema_foreign_keys_and_wal(tmp_path):
     path = tmp_path / "agent.sqlite3"
     repo = AgentRepository(path)

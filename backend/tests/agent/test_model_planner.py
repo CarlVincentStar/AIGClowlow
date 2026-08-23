@@ -91,7 +91,10 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
     facts = {
         "document.inspect": {
             "editable_ids": [1],
+            "heading_ids": [0],
             "editable_count": 1,
+            "heading_count": 1,
+            "language": "en",
             "style_sample_configured": False,
             "ordinary_key": "ordinary free text must not leave",
             f"leak-{secret}": "safe value",
@@ -138,6 +141,7 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
     assert system_contract["decision_schema"]["additionalProperties"] is False
     assert system_contract["immutable_rules"]
     assert public_context["run"]["constraints"]["authorized_editable_ids"] == [1]
+    assert public_context["run"]["constraints"]["candidate_count"] == 1
     assert public_context["run"]["budget"]["max_provider_calls"] == 3
     assert public_context["run"]["goal"] == (
         "Rewrite safely. api_key=[REDACTED]; token=[REDACTED]; "
@@ -147,7 +151,10 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
     assert public_context["facts"] == {
         "document.inspect": {
             "editable_ids": [1],
+            "heading_ids": [0],
             "editable_count": 1,
+            "heading_count": 1,
+            "language": "en",
             "style_sample_configured": False,
         },
         "quality.evaluate": {

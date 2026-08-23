@@ -212,6 +212,22 @@ def test_frozen_values_support_iteration_set_and_model_copy():
     assert copied_budget.max_steps == 20
 
 
+def test_candidate_count_is_frozen_and_defaults_for_legacy_snapshots():
+    legacy = RunConstraints(language="zh", strength="strong")
+    explicit = RunConstraints(language="zh", strength="strong", candidate_count=2)
+
+    assert legacy.candidate_count == 1
+    assert explicit.candidate_count == 2
+    with pytest.raises(ValidationError):
+        explicit.candidate_count = 3
+
+
+@pytest.mark.parametrize("value", [0, 4, True, "2"])
+def test_candidate_count_rejects_non_strict_or_out_of_range_values(value):
+    with pytest.raises(ValidationError):
+        RunConstraints(language="zh", strength="standard", candidate_count=value)
+
+
 def test_model_copy_update_revalidates_contract_invariants():
     budget = RunBudget()
     with pytest.raises(ValidationError):

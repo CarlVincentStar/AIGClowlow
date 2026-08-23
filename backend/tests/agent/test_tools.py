@@ -14,6 +14,9 @@ from app.services.segment_executor import (
     InMemoryProviderCallGate,
     ProviderCallBudgetExhausted,
     ProviderCallCancelled,
+    ProviderCallRejected,
+    QualityCheckFailed,
+    QualityCheckRetry,
     rewrite_segment_with_retry,
 )
 
@@ -79,7 +82,7 @@ async def _successful_executor(**kwargs):
     segment.quality_report = QualityReport(
         action="pass",
         evidence_level="local_heuristic",
-        meaning_check_status="needs_review",
+        meaning_check_status="passed",
         integrity_status="passed",
     )
     return RewriteResult(
@@ -225,6 +228,9 @@ async def test_inspect_returns_counts_and_ids_without_document_text(tool_context
     assert result.facts["segment_count"] == 4
     assert result.facts["editable_count"] == 2
     assert result.facts["protected_count"] == 2
+    assert result.facts["language"] == "zh"
+    assert result.facts["heading_ids"] == [0]
+    assert result.facts["heading_count"] == 1
     dumped = str(result.model_dump())
     assert "私密" not in dumped
     assert "private-paper" not in dumped
@@ -411,6 +417,100 @@ async def test_quality_classifies_integrity_failure_as_hard_failure(tool_context
     assert result.facts["retryable_ids"] == []
 
 
+@pytest.mark.parametrize(
+    ("report_values", "status", "rewritten", "expected_group"),
+    [
+        (
+            {"action": "pass", "meaning_check_status": "failed", "integrity_status": "passed"},
+            "done",
+            "rewrite",
+            "hard_failure_ids",
+        ),
+        (
+            {"action": "pass", "meaning_check_status": "passed", "integrity_status": "failed"},
+            "done",
+            "rewrite",
+            "hard_failure_ids",
+        ),
+        (
+            {"action": "pass", "meaning_check_status": "needs_review", "integrity_status": "passed"},
+            "done",
+            "rewrite",
+            "review_ids",
+        ),
+        (
+            {"action": "pass", "meaning_check_status": "not_checked", "integrity_status": "passed"},
+            "done",
+            "rewrite",
+            "review_ids",
+        ),
+        (
+            {"action": "pass", "meaning_check_status": "passed", "integrity_status": "not_checked"},
+            "done",
+            "rewrite",
+            "review_ids",
+        ),
+        (
+            {"action": "pass", "evidence_level": "demo", "meaning_check_status": "passed", "integrity_status": "passed"},
+            "done",
+            "rewrite",
+            "review_ids",
+        ),
+        (
+            {"action": "review", "meaning_check_status": "passed", "integrity_status": "passed"},
+            "done",
+            "rewrite",
+            "review_ids",
+        ),
+        (
+            {"action": "review", "meaning_check_status": "passed", "integrity_status": "passed"},
+            "failed",
+            "rewrite",
+            "review_ids",
+        ),
+        (
+            {"action": "pass", "meaning_check_status": "needs_review", "integrity_status": "passed"},
+            "failed",
+            "rewrite",
+            "review_ids",
+        ),
+        (
+            {"action": "pass", "meaning_check_status": "passed", "integrity_status": "passed"},
+            "done",
+            "",
+            "review_ids",
+        ),
+        (
+            {"action": "pass", "meaning_check_status": "passed", "integrity_status": "passed"},
+            "done",
+            "rewrite",
+            "passed_ids",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_quality_classification_requires_complete_positive_evidence(
+    tool_context, report_values, status, rewritten, expected_group
+):
+    segment = next(item for item in tool_context.document.segments if item.seg_id == 1)
+    segment.status = status
+    segment.rewritten = rewritten
+    segment.quality_report = QualityReport(**report_values)
+
+    result = await tool_context.registry.execute(
+        "quality.evaluate", {"segment_ids": [1]}, tool_context
+    )
+
+    groups = (
+        "hard_failure_ids",
+        "retryable_ids",
+        "review_ids",
+        "passed_ids",
+    )
+    assert result.facts[expected_group] == [1]
+    assert sum(len(result.facts[group]) for group in groups) == 1
+
+
 @pytest.mark.asyncio
 async def test_retry_rejects_segment_without_failed_or_retry_quality_state(tool_context):
     segment = next(item for item in tool_context.document.segments if item.seg_id == 1)
@@ -465,6 +565,7 @@ def test_tool_context_defensively_copies_repository_run(registry):
         rewrite_concurrency=1,
         candidate_count=1,
         registry=registry,
+        before_provider_call=InMemoryProviderCallGate(1),
     )
 
     context.run.usage.provider_calls = 7
@@ -473,6 +574,231 @@ def test_tool_context_defensively_copies_repository_run(registry):
     assert context.run is not original
     with pytest.raises(ValidationError):
         context.run.constraints.authorized_editable_ids = (999,)
+
+
+def test_tool_context_rejects_missing_provider_gate(registry):
+    provider = RecordingProvider()
+    with pytest.raises(ValueError, match="before_provider_call"):
+        ToolContext(
+            run=_run(),
+            document=_document(),
+            provider=provider,
+            artifact_store=RecordingArtifactStore(),
+            segment_executor=_successful_executor,
+            rewrite_concurrency=1,
+            candidate_count=1,
+            registry=registry,
+            before_provider_call=None,
+        )
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_frozen_candidate_count_ignores_later_live_settings_change(
+    monkeypatch, registry
+):
+    from app.config import get_settings
+
+    monkeypatch.setenv("REWRITE_CANDIDATES_STRONG", "2")
+    get_settings.cache_clear()
+    run = AgentRunSnapshot(
+        run_id="run-frozen-candidates",
+        doc_id="doc-frozen-candidates",
+        goal="Use the frozen candidate limit.",
+        constraints={
+            "language": "zh",
+            "strength": "strong",
+            "candidate_count": 2,
+            "authorized_editable_ids": [1],
+        },
+        budget={"max_provider_calls": 10},
+        planner="deterministic",
+        status="executing",
+    )
+    segment = Segment(
+        seg_id=1,
+        type="paragraph",
+        text="首先，该方法具有重要意义。其次，该机制具有重要作用。",
+    )
+    document = Document(
+        doc_id="doc-frozen-candidates",
+        filename="paper.docx",
+        language="zh",
+        segments=[
+            Segment(seg_id=0, type="heading", level=1, text="文献综述"),
+            segment,
+        ],
+    )
+    provider = RecordingProvider("围绕这一方法，现有研究更关注其在不同样本中的适用边界。")
+    context = ToolContext(
+        run=run,
+        document=document,
+        provider=provider,
+        artifact_store=RecordingArtifactStore(),
+        segment_executor=rewrite_segment_with_retry,
+        rewrite_concurrency=1,
+        candidate_count=2,
+        registry=registry,
+        before_provider_call=InMemoryProviderCallGate(10),
+    )
+
+    monkeypatch.setenv("REWRITE_CANDIDATES_STRONG", "3")
+    get_settings.cache_clear()
+    result = await registry.execute(
+        "rewrite.generate_candidates",
+        {"segment_ids": [1], "candidate_count": 2},
+        context,
+    )
+
+    assert result.status == "succeeded"
+    assert len(provider.calls) == 2
+    assert {call["options"]["candidate_count"] for call in provider.calls} == {2}
+    assert result.facts["candidate_count"] == 2
+    assert segment.quality_report is not None
+    assert segment.quality_report.candidate_count == 2
+
+
+@pytest.mark.parametrize(
+    ("strength", "heading"),
+    [
+        ("strong", "方法"),
+        ("strong", None),
+        ("light", "文献综述"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_frozen_candidate_upper_bound_keeps_single_candidate_sections(
+    strength, heading
+):
+    provider = RecordingProvider("围绕这一方法，现有研究更关注其适用边界。")
+    segment = Segment(
+        seg_id=1,
+        type="paragraph",
+        text="首先，该方法具有重要意义。其次，该机制具有重要作用。",
+    )
+    document_segments = [segment]
+    if heading is not None:
+        document_segments.insert(
+            0, Segment(seg_id=0, type="heading", level=1, text=heading)
+        )
+    document = Document(
+        doc_id="doc-single-candidate",
+        filename="paper.docx",
+        language="zh",
+        segments=document_segments,
+    )
+
+    await rewrite_segment_with_retry(
+        provider=provider,
+        document=document,
+        segment=segment,
+        language="zh",
+        strength=strength,
+        preset="scientific_paper",
+        protected_terms=[],
+        style_profile="academic_natural",
+        change_density="balanced",
+        style_sample=None,
+        before_provider_call=InMemoryProviderCallGate(3),
+        candidate_count_override=3,
+    )
+
+    assert len(provider.calls) == 1
+    assert provider.calls[0]["options"]["candidate_count"] == 1
+    assert segment.quality_report is not None
+    assert segment.quality_report.candidate_count == 1
+
+
+@pytest.mark.asyncio
+async def test_artifact_failure_rolls_back_every_requested_segment(registry):
+    class FailingStore:
+        def save(self, document, source_bytes=None):
+            raise OSError("disk details must not escape")
+
+    document = _document()
+    before = {
+        segment.seg_id: segment.model_dump(mode="python")
+        for segment in document.segments
+        if segment.seg_id in {1, 3}
+    }
+    context = ToolContext(
+        run=_run(),
+        document=document,
+        provider=RecordingProvider(),
+        artifact_store=FailingStore(),
+        segment_executor=_successful_executor,
+        rewrite_concurrency=2,
+        candidate_count=1,
+        registry=registry,
+        before_provider_call=InMemoryProviderCallGate(4),
+    )
+
+    result = await registry.execute(
+        "rewrite.generate_candidates",
+        {"segment_ids": [1, 3], "candidate_count": 1},
+        context,
+    )
+
+    assert result.status == "failed"
+    assert result.error.code == "artifact_persistence_failed"
+    assert result.mutations == []
+    after = {
+        segment.seg_id: segment.model_dump(mode="python")
+        for segment in document.segments
+        if segment.seg_id in {1, 3}
+    }
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("exception", "code", "retryable", "checkpoint_reason"),
+    [
+        (QualityCheckFailed("secret hard detail"), "quality_hard_failure", False, "quality_hard_failure"),
+        (QualityCheckRetry("secret retry detail"), "quality_retry_exhausted", True, "quality_retry_exhausted"),
+        (ProviderCallRejected("secret rejection detail"), "provider_call_rejected", False, "provider_call_rejected"),
+        (ProviderCallBudgetExhausted("secret budget detail"), "provider_budget_exhausted", False, "provider_budget_exhausted"),
+        (ProviderCallCancelled("secret cancel detail"), "provider_call_cancelled", False, "run_cancelled"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_segment_executor_exceptions_have_typed_safe_results(
+    registry, exception, code, retryable, checkpoint_reason
+):
+    async def executor(**kwargs):
+        raise exception
+
+    context = ToolContext(
+        run=_run(authorized=(1,), protected=()),
+        document=_document(),
+        provider=RecordingProvider(),
+        artifact_store=RecordingArtifactStore(),
+        segment_executor=executor,
+        rewrite_concurrency=1,
+        candidate_count=1,
+        registry=registry,
+        before_provider_call=InMemoryProviderCallGate(2),
+    )
+
+    result = await registry.execute(
+        "rewrite.generate_candidates",
+        {"segment_ids": [1], "candidate_count": 1},
+        context,
+    )
+
+    assert result.status == "failed"
+    assert result.error.code == code
+    assert result.error.retryable is retryable
+    assert result.error.checkpoint_reason == checkpoint_reason
+    assert "secret" not in str(result.model_dump())
+    if isinstance(exception, QualityCheckFailed):
+        segment = next(item for item in context.document.segments if item.seg_id == 1)
+        assert segment.quality_report is not None
+        assert segment.quality_report.action == "fail"
+        evaluated = await registry.execute(
+            "quality.evaluate", {"segment_ids": [1]}, context
+        )
+        assert evaluated.facts["hard_failure_ids"] == [1]
+        assert evaluated.facts["retryable_ids"] == []
 
 
 class FirstNoOpThenCleanProvider(RecordingProvider):

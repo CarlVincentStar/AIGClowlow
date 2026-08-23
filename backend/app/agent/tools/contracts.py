@@ -10,7 +10,6 @@ from typing import Annotated, Any, Protocol
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agent.domain import AgentRunSnapshot, ToolError, ToolResult
-from app.config import get_settings
 from app.models.document import Document, Segment
 from app.models.provider import RewriteResult
 from app.providers.base import RewriteProvider
@@ -69,6 +68,7 @@ class SegmentExecutor(Protocol):
         style_sample: str | None,
         style_prompt_override: str | None = None,
         before_provider_call: ProviderCallGate | Callable[[], Awaitable[None]] | None = None,
+        candidate_count_override: int | None = None,
     ) -> RewriteResult:
         raise NotImplementedError
 
@@ -81,17 +81,6 @@ class RegistryPort(Protocol):
 
     def names(self) -> set[str]:
         raise NotImplementedError
-
-
-def _configured_candidate_count(run: AgentRunSnapshot) -> int:
-    if run.constraints.language != "zh" or run.constraints.strength == "light":
-        return 1
-    settings = get_settings()
-    return (
-        settings.rewrite_candidates_strong
-        if run.constraints.strength == "strong"
-        else settings.rewrite_candidates_standard
-    )
 
 
 @dataclass(frozen=True)
@@ -111,7 +100,7 @@ class ToolContext:
     rewrite_concurrency: int
     candidate_count: int
     registry: RegistryPort
-    before_provider_call: ProviderCallGate | Callable[[], Awaitable[None]] | None = None
+    before_provider_call: ProviderCallGate | Callable[[], Awaitable[None]]
     style_prompt_override: str | None = None
     semaphore: asyncio.Semaphore = field(init=False, repr=False, compare=False)
 
@@ -123,8 +112,10 @@ class ToolContext:
             raise ValueError("rewrite_concurrency must be a positive integer")
         if type(self.candidate_count) is not int or not 1 <= self.candidate_count <= 3:
             raise ValueError("candidate_count must be between one and three")
-        if self.candidate_count != _configured_candidate_count(copied_run):
-            raise ValueError("candidate_count must match frozen server configuration")
+        if self.candidate_count != copied_run.constraints.candidate_count:
+            raise ValueError("candidate_count must match frozen run constraints")
+        if self.before_provider_call is None or not callable(self.before_provider_call):
+            raise ValueError("before_provider_call must be callable")
         if self.style_prompt_override is not None and (
             type(self.style_prompt_override) is not str
             or not self.style_prompt_override.strip()

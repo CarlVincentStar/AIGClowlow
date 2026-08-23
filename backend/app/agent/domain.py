@@ -249,6 +249,7 @@ class RunUsage(DomainModel):
 class RunConstraints(FrozenDomainModel):
     language: Literal["zh", "en"]
     strength: Literal["light", "standard", "strong"]
+    candidate_count: int = Field(default=1, strict=True, ge=1, le=3)
     preset: RewritePreset = "scientific_paper"
     protected_terms: tuple[str, ...] = Field(default_factory=tuple)
     protected_seg_ids: tuple[int, ...] = Field(default_factory=tuple)
