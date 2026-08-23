@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 
 SegmentType = Literal["heading", "paragraph", "table_cell", "caption"]
@@ -58,7 +59,10 @@ class Segment(BaseModel):
     rewritten: str | None = None
     status: SegmentStatus = "pending"
     error: str | None = None
-    failure_code: SegmentFailureCode | None = None
+    failure_code: SkipJsonSchema[SegmentFailureCode | None] = Field(
+        default=None,
+        exclude=True,
+    )
     quality_report: QualityReport | None = None
     accepted: bool | None = None
 

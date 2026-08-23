@@ -952,6 +952,151 @@ async def test_segment_executor_exceptions_have_typed_safe_results(
 
 
 @pytest.mark.asyncio
+async def test_real_integrity_retry_is_persisted_as_hard_and_cannot_retry(registry):
+    class IntegrityBreakingProvider(RecordingProvider):
+        async def rewrite(self, text, language, strength, options):
+            self.calls.append({"text": text, "options": dict(options)})
+            return RewriteResult(
+                rewritten_text="研究于2021年覆盖200家企业。",
+                raw={},
+                provider="test",
+            )
+
+    provider = IntegrityBreakingProvider()
+    segment = Segment(
+        seg_id=1,
+        type="paragraph",
+        text="研究于2020年覆盖100家企业。",
+    )
+    document = Document(
+        doc_id="doc-real-hard-quality",
+        filename="paper.docx",
+        language="zh",
+        segments=[segment],
+    )
+    run = AgentRunSnapshot(
+        run_id="run-real-hard-quality",
+        doc_id=document.doc_id,
+        goal="Preserve integrity.",
+        constraints={
+            "language": "zh",
+            "strength": "light",
+            "authorized_editable_ids": [1],
+        },
+        budget={"max_provider_calls": 10},
+        planner="deterministic",
+        status="executing",
+    )
+    context = ToolContext(
+        run=run,
+        document=document,
+        provider=provider,
+        artifact_store=RecordingArtifactStore(),
+        segment_executor=rewrite_segment_with_retry,
+        rewrite_concurrency=1,
+        candidate_count=1,
+        registry=registry,
+        before_provider_call=InMemoryProviderCallGate(10),
+    )
+
+    generated = await registry.execute(
+        "rewrite.generate_candidates",
+        {"segment_ids": [1], "candidate_count": 1},
+        context,
+    )
+    evaluated = await registry.execute(
+        "quality.evaluate", {"segment_ids": [1]}, context
+    )
+    retried = await registry.execute(
+        "rewrite.retry_segments", {"segment_ids": [1]}, context
+    )
+
+    assert generated.error.code == "quality_hard_failure"
+    assert generated.error.retryable is False
+    assert segment.failure_code == "quality_hard_failure"
+    assert segment.quality_report is not None
+    assert segment.quality_report.integrity_status == "failed"
+    assert evaluated.facts["hard_failure_ids"] == [1]
+    assert evaluated.facts["retryable_ids"] == []
+    assert retried.status == "rejected"
+    assert retried.error.code == "retry_not_allowed"
+    assert len(provider.calls) == 3
+
+
+@pytest.mark.parametrize(
+    "report_values",
+    [
+        {"action": "fail", "meaning_check_status": "passed", "integrity_status": "passed"},
+        {"action": "retry", "meaning_check_status": "failed", "integrity_status": "passed"},
+        {"action": "retry", "meaning_check_status": "passed", "integrity_status": "failed"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_quality_retry_with_existing_hard_report_maps_to_hard_failure(
+    registry, report_values
+):
+    async def executor(**kwargs):
+        kwargs["segment"].quality_report = QualityReport(
+            evidence_level="provider_review",
+            **report_values,
+        )
+        raise QualityCheckRetry("secret detail")
+
+    context = ToolContext(
+        run=_run(authorized=(1,), protected=()),
+        document=_document(),
+        provider=RecordingProvider(),
+        artifact_store=RecordingArtifactStore(),
+        segment_executor=executor,
+        rewrite_concurrency=1,
+        candidate_count=1,
+        registry=registry,
+        before_provider_call=InMemoryProviderCallGate(2),
+    )
+
+    result = await registry.execute(
+        "rewrite.generate_candidates",
+        {"segment_ids": [1], "candidate_count": 1},
+        context,
+    )
+
+    assert result.error.code == "quality_hard_failure"
+    assert result.error.retryable is False
+    assert context.document.segments[1].failure_code == "quality_hard_failure"
+
+
+@pytest.mark.asyncio
+async def test_retry_tool_rejects_hard_report_even_with_retryable_failure_code(
+    tool_context,
+):
+    executor_calls = 0
+
+    async def executor(**kwargs):
+        nonlocal executor_calls
+        executor_calls += 1
+        return await _successful_executor(**kwargs)
+
+    segment = next(item for item in tool_context.document.segments if item.seg_id == 1)
+    segment.status = "failed"
+    segment.failure_code = "quality_retry_exhausted"
+    segment.quality_report = QualityReport(
+        action="retry",
+        evidence_level="provider_review",
+        meaning_check_status="passed",
+        integrity_status="failed",
+    )
+    context = tool_context.with_segment_executor(executor)
+
+    result = await context.registry.execute(
+        "rewrite.retry_segments", {"segment_ids": [1]}, context
+    )
+
+    assert result.status == "rejected"
+    assert result.error.code == "retry_not_allowed"
+    assert executor_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_mixed_failure_priority_is_independent_of_requested_id_order(registry):
     failures = (
         ("provider_call_cancelled", lambda: ProviderCallCancelled("cancel secret")),

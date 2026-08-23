@@ -13,9 +13,65 @@ from app.config import get_settings
 from app.main import app
 from app.models.document import Document, QualityReport, Segment
 from app.models.provider import RewriteResult
-from app.services.store import save_document
+from app.services.store import save_document, save_task
 
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def test_internal_segment_failure_code_is_absent_from_legacy_api_and_openapi():
+    document = Document(
+        doc_id="internal-failure-code",
+        filename="paper.txt",
+        segments=[
+            Segment(
+                seg_id=0,
+                type="paragraph",
+                text="original",
+                status="failed",
+                error="safe legacy message",
+                failure_code="provider_call_rejected",
+            )
+        ],
+    )
+    save_document(document)
+    save_task(
+        "task-internal-failure-code",
+        {
+            "task_id": "task-internal-failure-code",
+            "doc_id": document.doc_id,
+            "status": "failed",
+            "processed": 1,
+            "total": 1,
+            "error": "safe legacy message",
+        },
+    )
+    client = TestClient(app)
+
+    result_segment = client.get(f"/api/result/{document.doc_id}").json()[
+        "segments"
+    ][0]
+    preview_segment = client.get(
+        "/api/tasks/task-internal-failure-code"
+    ).json()["segments_preview"][0]
+    bulk_segment = client.post(
+        f"/api/segments/{document.doc_id}/bulk",
+        json={"action": "reject", "seg_ids": [0]},
+    ).json()["segments"][0]
+    document.segments[0].status = "failed"
+    document.segments[0].failure_code = "provider_budget_exhausted"
+    updated_segment = client.post(
+        f"/api/segments/{document.doc_id}/0",
+        json={"rewritten": "manual", "accepted": True},
+    ).json()["segment"]
+    openapi = client.get("/openapi.json").json()
+
+    assert "failure_code" not in result_segment
+    assert "failure_code" not in preview_segment
+    assert "failure_code" not in bulk_segment
+    assert "failure_code" not in updated_segment
+    assert "failure_code" not in openapi["components"]["schemas"]["Segment"][
+        "properties"
+    ]
 
 
 def test_manual_fact_edit_removes_stale_quality_from_api_summary_and_export():

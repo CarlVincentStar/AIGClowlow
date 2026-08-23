@@ -117,6 +117,22 @@ def _strict_document_payload(payload: Any) -> None:
             raise CorruptArtifact("placeholder contains unknown fields")
 
 
+def _artifact_document_payload(document: Document, *, mode: str) -> dict[str, Any]:
+    """Serialize private agent metadata omitted from every public model dump."""
+
+    payload = document.model_dump(mode=mode)
+    serialized_segments = payload.get("segments")
+    if not isinstance(serialized_segments, list) or len(serialized_segments) != len(
+        document.segments
+    ):
+        raise ArtifactError("document snapshot is invalid")
+    for serialized, segment in zip(serialized_segments, document.segments, strict=True):
+        if not isinstance(serialized, dict):
+            raise ArtifactError("document snapshot is invalid")
+        serialized["failure_code"] = segment.failure_code
+    return payload
+
+
 class AgentArtifactStore:
     @staticmethod
     def _check_platform_capabilities() -> None:
@@ -535,7 +551,10 @@ class AgentArtifactStore:
             os.mkdir(temp_name, mode=0o700, dir_fd=generations_fd)
             temp_fd = self._open_child_directory(generations_fd, temp_name, create=False)
             assert temp_fd is not None
-            staged["document.json"] = self._stage_file(temp_fd, self._json_bytes(document.model_dump(mode="json")))
+            staged["document.json"] = self._stage_file(
+                temp_fd,
+                self._json_bytes(_artifact_document_payload(document, mode="json")),
+            )
             if source is not None:
                 staged["source.docx"] = self._stage_file(temp_fd, source)
             metadata = {"doc_id": document.doc_id, "updated_at": datetime.now(timezone.utc).isoformat()}
@@ -635,7 +654,7 @@ class AgentArtifactStore:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", UserWarning)
-                document_data = document.model_dump(mode="python")
+                document_data = _artifact_document_payload(document, mode="python")
             document = Document.model_validate(document_data)
         except Exception as exc:
             raise ArtifactError("document snapshot is invalid") from exc

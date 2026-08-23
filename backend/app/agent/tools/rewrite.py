@@ -71,6 +71,14 @@ def _evidence_ref(context: ToolContext, segment: Segment) -> str:
     return f"quality/{context.document.doc_id}/segment-{segment.seg_id}/{level}-v1"
 
 
+def _hard_quality_report(report: QualityReport | None) -> bool:
+    return report is not None and (
+        report.integrity_status == "failed"
+        or report.meaning_check_status == "failed"
+        or report.action == "fail"
+    )
+
+
 def _classify(segments: list[Segment]) -> dict[str, list[int]]:
     groups = {
         "hard_failure_ids": [],
@@ -80,11 +88,7 @@ def _classify(segments: list[Segment]) -> dict[str, list[int]]:
     }
     for segment in segments:
         report = segment.quality_report
-        if report is not None and (
-            report.meaning_check_status == "failed"
-            or report.integrity_status == "failed"
-            or report.action == "fail"
-        ):
+        if _hard_quality_report(report):
             groups["hard_failure_ids"].append(segment.seg_id)
         elif segment.failure_code in _NON_RETRYABLE_FAILURE_CODES:
             groups["review_ids"].append(segment.seg_id)
@@ -150,6 +154,15 @@ async def _execute_one(context: ToolContext, segment: Segment) -> _ExecutionOutc
             )
             return _ExecutionOutcome(segment.seg_id, False, "quality_hard_failure")
         except QualityCheckRetry:
+            if _hard_quality_report(segment.quality_report):
+                mark_rewrite_failed(
+                    segment,
+                    "segment quality hard failure",
+                    failure_code="quality_hard_failure",
+                )
+                return _ExecutionOutcome(
+                    segment.seg_id, False, "quality_hard_failure"
+                )
             if segment.quality_report is None:
                 segment.quality_report = QualityReport(
                     action="retry",
@@ -427,7 +440,8 @@ class RetrySegmentsTool:
             return rejected("document_scope_mismatch", "document scope does not match the run")
         segments = [by_id[segment_id] for segment_id in arguments.segment_ids]
         if any(
-            segment.failure_code in _NON_RETRYABLE_FAILURE_CODES
+            _hard_quality_report(segment.quality_report)
+            or segment.failure_code in _NON_RETRYABLE_FAILURE_CODES
             or (
                 segment.status != "failed"
                 and not (

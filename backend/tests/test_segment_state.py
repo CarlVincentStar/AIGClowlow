@@ -180,9 +180,7 @@ def test_segment_failure_code_is_strict_and_backward_compatible():
     )
 
     assert legacy.failure_code is None
-    assert coded.model_dump(mode="json")["failure_code"] == (
-        "provider_budget_exhausted"
-    )
+    assert coded.failure_code == "provider_budget_exhausted"
     with pytest.raises(ValidationError):
         Segment(
             seg_id=3,
@@ -190,6 +188,20 @@ def test_segment_failure_code_is_strict_and_backward_compatible():
             text="invalid",
             failure_code="provider secret body",
         )
+
+
+def test_segment_public_serialization_omits_internal_failure_code():
+    segment = Segment(
+        seg_id=1,
+        type="paragraph",
+        text="failed",
+        status="failed",
+        failure_code="provider_call_rejected",
+    )
+
+    assert "failure_code" not in segment.model_dump()
+    assert "failure_code" not in segment.model_dump_json()
+    assert "failure_code" not in Segment.model_json_schema()["properties"]
 
 
 def test_skipped_segment_is_not_editable_even_when_protected_flag_missing():
