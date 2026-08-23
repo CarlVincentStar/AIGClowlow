@@ -8,14 +8,14 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
 import threading
 import uuid
+import warnings
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 from app.models.document import Document
 from app.services.style_controls import DENSITY_GUIDANCE, STYLE_GUIDANCE
@@ -270,17 +270,6 @@ class AgentArtifactStore:
         with self._locked_document_handle(doc_id, create=False) as (path, _, _):
             return path
 
-    @contextmanager
-    def document_lifecycle(self, doc_id: str) -> Iterator[None]:
-        """Coordinate one document's artifact/repository lifecycle in-process.
-
-        Task9 should hold this context across the idempotent deletion coordinator
-        or save-plus-run-create operation; cross-process leases remain authoritative.
-        """
-        self._validate_id(doc_id, kind="document")
-        with _DOCUMENT_LOCKS.acquire(doc_id):
-            yield
-
     @staticmethod
     def _entry_stat(fd: int, name: str) -> os.stat_result | None:
         try:
@@ -301,6 +290,42 @@ class AgentArtifactStore:
             os.unlink(name, dir_fd=fd)
         except FileNotFoundError:
             pass
+
+    @classmethod
+    def _remove_tree_at(cls, parent_fd: int, name: str) -> None:
+        """Remove one verified child tree without following pathname aliases."""
+        try:
+            initial = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(initial.st_mode) and not stat.S_ISLNK(initial.st_mode):
+            child_fd = cls._open_child_directory(parent_fd, name, create=False)
+            if child_fd is None:
+                return
+            try:
+                for child in os.listdir(child_fd):
+                    cls._remove_tree_at(child_fd, child)
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if not _same_inode(initial, current) or not _same_inode(os.fstat(child_fd), current):
+                    raise UnsafeArtifactPath("artifact directory changed during removal")
+                os.rmdir(name, dir_fd=parent_fd)
+            finally:
+                os.close(child_fd)
+            return
+        try:
+            file_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+        except OSError:
+            file_fd = -1
+        try:
+            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if not _same_inode(initial, current):
+                raise UnsafeArtifactPath("artifact entry changed during removal")
+            if file_fd >= 0 and not _same_inode(os.fstat(file_fd), current):
+                raise UnsafeArtifactPath("artifact entry changed during removal")
+            os.unlink(name, dir_fd=parent_fd)
+        finally:
+            if file_fd >= 0:
+                os.close(file_fd)
 
     @classmethod
     def _stage_file(cls, directory_fd: int, payload: bytes) -> str:
@@ -333,12 +358,13 @@ class AgentArtifactStore:
             raise
 
     @classmethod
-    def _replace_generation(cls, directory: Path, directory_fd: int, staged: dict[str, str]) -> None:
+    def _replace_generation(cls, directory: Path, directory_fd: int, staged: dict[str, str], remove: set[str] | None = None) -> None:
         backups: dict[str, str | None] = {}
         replaced: list[str] = []
+        remove = remove or set()
         try:
             cls._verify_directory(directory, directory_fd)
-            for name in staged:
+            for name in tuple(staged) + tuple(remove):
                 info = cls._reject_symlink(directory_fd, name, f"artifact file cannot be a symlink: {name}")
                 backup = None
                 if info is not None:
@@ -350,6 +376,8 @@ class AgentArtifactStore:
             for name, temp_name in staged.items():
                 os.replace(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
                 replaced.append(name)
+            for name in remove:
+                cls._unlink_at(directory_fd, name)
             cls._fsync_fd(directory_fd)
         except BaseException:
             for name in reversed(replaced):
@@ -369,6 +397,20 @@ class AgentArtifactStore:
                     cls._unlink_at(directory_fd, backup)
             cls._fsync_fd(directory_fd)
 
+    @classmethod
+    def _publish_single(cls, directory: Path, directory_fd: int, name: str, temp_name: str) -> None:
+        """Publish one private file without a backup-rename window."""
+        try:
+            cls._verify_directory(directory, directory_fd)
+            info = cls._reject_symlink(directory_fd, name, f"artifact file cannot be a symlink: {name}")
+            if info is not None and not stat.S_ISREG(info.st_mode):
+                raise UnsafeArtifactPath(f"artifact file is not regular: {name}")
+            os.replace(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            cls._fsync_fd(directory_fd)
+        finally:
+            cls._unlink_at(directory_fd, temp_name)
+            cls._fsync_fd(directory_fd)
+
     @staticmethod
     def _json_bytes(value: Any) -> bytes:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -381,14 +423,15 @@ class AgentArtifactStore:
         generations_fd = self._open_child_directory(document_fd, "generations", create=False)
         if generations_fd is None:
             raise CorruptArtifact("artifact generations directory is missing")
-        generation_fd = self._open_child_directory(generations_fd, manifest["generation"], create=False)
-        if generation_fd is None:
-            os.close(generations_fd)
-            raise CorruptArtifact("selected artifact generation is missing")
         try:
-            yield manifest["generation"], generation_fd
+            generation_fd = self._open_child_directory(generations_fd, manifest["generation"], create=False)
+            if generation_fd is None:
+                raise CorruptArtifact("selected artifact generation is missing")
+            try:
+                yield manifest["generation"], generation_fd
+            finally:
+                os.close(generation_fd)
         finally:
-            os.close(generation_fd)
             os.close(generations_fd)
 
     @staticmethod
@@ -400,7 +443,7 @@ class AgentArtifactStore:
                 pass
 
     @staticmethod
-    def _cleanup_generation_tree(document_fd: int, generations_path: Path, current: str | None) -> None:
+    def _cleanup_generation_tree(document_fd: int, current: str | None) -> None:
         generations_fd = AgentArtifactStore._open_child_directory(document_fd, "generations", create=False)
         if generations_fd is None:
             return
@@ -408,26 +451,37 @@ class AgentArtifactStore:
             for name in os.listdir(generations_fd):
                 if name == current or not (_GENERATION_NAME.fullmatch(name) or name.startswith(".generation-")):
                     continue
-                info = os.stat(name, dir_fd=generations_fd, follow_symlinks=False)
-                if stat.S_ISLNK(info.st_mode):
-                    continue
-                if stat.S_ISDIR(info.st_mode):
-                    shutil.rmtree(generations_path / name)
+                AgentArtifactStore._remove_tree_at(generations_fd, name)
         finally:
             os.close(generations_fd)
 
     def _write_compatibility_mirrors(self, document_fd: int, document: Document, source: bytes | None) -> None:
+        staged: dict[str, str] = {}
         try:
             with self._current_generation(document_fd, document.doc_id) as (_, generation_fd):
-                staged = {
-                    "document.json": self._stage_file(document_fd, self._read_bytes(generation_fd, "document.json", missing_message="canonical document is missing")),
-                    "metadata.json": self._stage_file(document_fd, self._read_bytes(generation_fd, "metadata.json", missing_message="canonical metadata is missing")),
-                }
-                if source is not None:
-                    staged["source.docx"] = self._stage_file(document_fd, source)
-                self._replace_generation(self.root / document.doc_id, document_fd, staged)
+                staged["document.json"] = self._stage_file(document_fd, self._read_bytes(generation_fd, "document.json", missing_message="canonical document is missing"))
+                staged["metadata.json"] = self._stage_file(document_fd, self._read_bytes(generation_fd, "metadata.json", missing_message="canonical metadata is missing"))
+            if source is not None:
+                staged["source.docx"] = self._stage_file(document_fd, source)
+            self._replace_generation(self.root / document.doc_id, document_fd, staged, remove=set() if source is not None else {"source.docx"})
         except BaseException:
-            self._cleanup_staged(document_fd, locals().get("staged", {}))
+            self._cleanup_staged(document_fd, staged)
+            raise
+
+    def _restore_manifest(self, document_fd: int, previous_manifest: bytes | None) -> None:
+        if previous_manifest is None:
+            try:
+                os.unlink("current.json", dir_fd=document_fd)
+            except FileNotFoundError:
+                pass
+        else:
+            staged: dict[str, str] = {}
+            try:
+                staged["current.json"] = self._stage_file(document_fd, previous_manifest)
+                os.rename(staged["current.json"], "current.json", src_dir_fd=document_fd, dst_dir_fd=document_fd)
+            finally:
+                self._cleanup_staged(document_fd, staged)
+        self._fsync_fd(document_fd)
 
     def _save_generation(self, document_fd: int, directory: Path, document: Document, source: bytes | None) -> None:
         generations_fd = self._open_child_directory(document_fd, "generations", create=True)
@@ -439,7 +493,12 @@ class AgentArtifactStore:
         published = False
         manifest_published = False
         manifest_staged: dict[str, str] = {}
+        previous_manifest: bytes | None = None
         try:
+            try:
+                previous_manifest = self._read_bytes(document_fd, "current.json", missing_message="current manifest is missing")
+            except ArtifactNotFound:
+                previous_manifest = None
             os.mkdir(temp_name, mode=0o700, dir_fd=generations_fd)
             temp_fd = self._open_child_directory(generations_fd, temp_name, create=False)
             assert temp_fd is not None
@@ -474,28 +533,59 @@ class AgentArtifactStore:
                     pass
             if published and not manifest_published:
                 try:
-                    shutil.rmtree(directory / "generations" / generation_name)
+                    generations_parent = self._open_child_directory(document_fd, "generations", create=False)
+                    if generations_parent is not None:
+                        try:
+                            self._remove_tree_at(generations_parent, generation_name)
+                        finally:
+                            os.close(generations_parent)
                 except BaseException:
                     pass
             elif not published:
                 try:
-                    shutil.rmtree(directory / "generations" / temp_name)
+                    generations_parent = self._open_child_directory(document_fd, "generations", create=False)
+                    if generations_parent is not None:
+                        try:
+                            self._remove_tree_at(generations_parent, temp_name)
+                        finally:
+                            os.close(generations_parent)
                 except BaseException:
                     pass
             os.close(generations_fd)
             raise
-        os.close(generations_fd)
         try:
             self._write_compatibility_mirrors(document_fd, document, source)
-        finally:
+        except BaseException:
             try:
-                self._cleanup_generation_tree(document_fd, directory / "generations", generation_name)
+                self._restore_manifest(document_fd, previous_manifest)
+            finally:
+                try:
+                    generations_parent = self._open_child_directory(document_fd, "generations", create=False)
+                    if generations_parent is not None:
+                        try:
+                            self._remove_tree_at(generations_parent, generation_name)
+                        finally:
+                            os.close(generations_parent)
+                except BaseException:
+                    pass
+                self._fsync_fd(document_fd)
+            os.close(generations_fd)
+            raise
+        os.close(generations_fd)
+        try:
+            try:
+                self._cleanup_generation_tree(document_fd, generation_name)
             except BaseException:
                 pass
+        finally:
+            self._fsync_fd(document_fd)
 
     def save(self, document: Document, source_bytes: bytes | None = None) -> None:
         try:
-            document = Document.model_validate(document.model_dump(mode="python"))
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                document_data = document.model_dump(mode="python")
+            document = Document.model_validate(document_data)
         except Exception as exc:
             raise ArtifactError("document snapshot is invalid") from exc
         self._validate_id(document.doc_id, kind="document")
@@ -571,10 +661,8 @@ class AgentArtifactStore:
                 source = None if source_info is None else self._read_bytes(generation_fd, "source.docx", missing_message="source artifact is missing")
                 return document, source
 
-    def _delete_locked(self, doc_id: str, active_doc_ids: set[str] | None = None, is_active: Callable[[str], bool] | None = None) -> bool:
+    def _delete_locked(self, doc_id: str, active_doc_ids: set[str] | None = None) -> bool:
         if active_doc_ids is not None and doc_id in active_doc_ids:
-            return False
-        if is_active is not None and is_active(doc_id):
             return False
         with self._document_handle(doc_id, create=False) as (directory, directory_fd, root_fd):
             if directory_fd is None:
@@ -583,7 +671,7 @@ class AgentArtifactStore:
             current = os.lstat(directory)
             if not _same_inode(identity, current) or stat.S_ISLNK(current.st_mode):
                 raise UnsafeArtifactPath("artifact directory changed during deletion")
-            shutil.rmtree(directory)
+            self._remove_tree_at(root_fd, doc_id)
             self._fsync_fd(root_fd)
             return True
 
@@ -611,7 +699,7 @@ class AgentArtifactStore:
         except (ArtifactError, TypeError, ValueError):
             return None
 
-    def delete_expired(self, cutoff: datetime, active_doc_ids: set[str], *, is_active: Callable[[str], bool] | None = None) -> list[str]:
+    def delete_expired(self, cutoff: datetime, active_doc_ids: set[str]) -> list[str]:
         cutoff = _aware_utc(cutoff, name="cutoff")
         for doc_id in active_doc_ids:
             self._validate_id(doc_id, kind="document")
@@ -640,14 +728,14 @@ class AgentArtifactStore:
                         try:
                             manifest = self._read_json(directory_fd, "current.json", missing_message="artifact generation manifest is missing")
                             current = manifest.get("generation") if isinstance(manifest.get("generation"), str) else None
-                            self._cleanup_generation_tree(directory_fd, directory / "generations", current)
+                            self._cleanup_generation_tree(directory_fd, current)
                         except BaseException:
                             pass
                 except UnsafeArtifactPath:
                     continue
                 if doc_id in active_doc_ids:
                     continue
-                if expired and self._delete_locked(doc_id, active_doc_ids, is_active):
+                if expired and self._delete_locked(doc_id, active_doc_ids):
                     deleted.append(doc_id)
         return deleted
 
@@ -697,8 +785,9 @@ class AgentArtifactStore:
             with self._runs_handle(doc_id, create=True) as (runs, runs_fd, _):
                 assert runs_fd is not None
                 self._reject_symlink(runs_fd, f"{run_id}.json", "run controls file cannot be a symlink")
-                staged = {f"{run_id}.json": self._stage_file(runs_fd, self._json_bytes(validated))}
-                self._replace_generation(runs, runs_fd, staged)
+                name = f"{run_id}.json"
+                staged_name = self._stage_file(runs_fd, self._json_bytes(validated))
+                self._publish_single(runs, runs_fd, name, staged_name)
 
     def load_run_controls(self, doc_id: str, run_id: str) -> dict[str, str]:
         self._validate_id(doc_id, kind="document")

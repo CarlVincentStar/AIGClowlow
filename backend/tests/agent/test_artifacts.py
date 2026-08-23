@@ -162,6 +162,73 @@ def test_manifest_publish_then_crash_keeps_complete_new_generation(tmp_path, mon
     assert source == b"new"
 
 
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_compatibility_publication_failure_restores_previous_bundle(tmp_path, monkeypatch, fail_at):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    store.save(_document(), source_bytes=b"old")
+    directory = store.document_dir("doc-1")
+    old_top_level = {name: (directory / name).read_bytes() for name in ("document.json", "metadata.json", "source.docx")}
+    original_replace = os.replace
+    manifest_seen = False
+    mirror_calls = 0
+
+    def fail_mirror(source, target, **kwargs):
+        nonlocal manifest_seen, mirror_calls
+        if target == "current.json":
+            manifest_seen = True
+        elif manifest_seen and target in {"document.json", "metadata.json", "source.docx"}:
+            mirror_calls += 1
+            if mirror_calls == fail_at:
+                raise OSError("injected compatibility publication failure")
+        return original_replace(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_mirror)
+    updated = _document()
+    updated.segments[0].text = "new"
+    with pytest.raises(OSError):
+        store.save(updated, source_bytes=b"new")
+
+    restored, source = store.load("doc-1")
+    assert restored.segments[0].text == "正文 😀"
+    assert source == b"old"
+    assert {name: (directory / name).read_bytes() for name in old_top_level} == old_top_level
+    manifest = json.loads((directory / "current.json").read_text())
+    assert (directory / "generations" / manifest["generation"]).is_dir()
+    assert not list(directory.glob(".artifact-*.tmp"))
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_first_compatibility_publication_failure_leaves_no_bundle(tmp_path, monkeypatch, fail_at):
+    store = AgentArtifactStore(tmp_path / "artifacts")
+    original_replace = os.replace
+    manifest_seen = False
+    mirror_calls = 0
+
+    def fail_mirror(source, target, **kwargs):
+        nonlocal manifest_seen, mirror_calls
+        if target == "current.json":
+            manifest_seen = True
+        elif manifest_seen and target in {"document.json", "metadata.json", "source.docx"}:
+            mirror_calls += 1
+            if mirror_calls == fail_at:
+                raise OSError("injected compatibility publication failure")
+        return original_replace(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_mirror)
+    with pytest.raises(OSError):
+        store.save(_document(), source_bytes=b"new")
+
+    directory = store.document_dir("doc-1")
+    with pytest.raises(ArtifactError):
+        store.load("doc-1")
+    assert not (directory / "current.json").exists()
+    assert not (directory / "document.json").exists()
+    assert not (directory / "metadata.json").exists()
+    assert not (directory / "source.docx").exists()
+    assert not list(directory.glob(".artifact-*.tmp"))
+    assert not list((directory / "generations").glob("generation-*"))
+
+
 def test_staging_failure_cleans_every_owned_temp(tmp_path, monkeypatch):
     store = AgentArtifactStore(tmp_path / "artifacts")
     store.save(_document(), source_bytes=b"old")
@@ -404,10 +471,10 @@ def test_delete_expired_rechecks_active_ids_before_delete(tmp_path):
     release = threading.Event()
     original_delete = store._delete_locked
 
-    def gated_delete(doc_id, active_doc_ids=None, is_active=None):
+    def gated_delete(doc_id, active_doc_ids=None):
         entered.set()
         assert release.wait(timeout=5)
-        return original_delete(doc_id, active_doc_ids, is_active)
+        return original_delete(doc_id, active_doc_ids)
 
     store._delete_locked = gated_delete
     result: list[str] = []
@@ -419,27 +486,6 @@ def test_delete_expired_rechecks_active_ids_before_delete(tmp_path):
     worker.join(timeout=5)
     assert not worker.is_alive()
     assert result == []
-    assert store.document_dir("doc-1").exists()
-
-
-def test_delete_expired_rechecks_lifecycle_callback(tmp_path):
-    store = AgentArtifactStore(tmp_path / "artifacts")
-    store.save(_document())
-    active = False
-
-    assert store.delete_expired(
-        datetime.now(timezone.utc) + timedelta(seconds=1),
-        set(),
-        is_active=lambda doc_id: active,
-    ) == ["doc-1"]
-
-    store.save(_document())
-    active = True
-    assert store.delete_expired(
-        datetime.now(timezone.utc) + timedelta(seconds=1),
-        set(),
-        is_active=lambda doc_id: active,
-    ) == []
     assert store.document_dir("doc-1").exists()
 
 
@@ -459,13 +505,6 @@ def test_custom_style_prompt_fallback_round_trips(tmp_path, sample):
     assert "句子特征不足" in prompt
     store.save_run_controls("doc-1", "run-1", {"style_prompt": prompt})
     assert store.load_run_controls("doc-1", "run-1")["style_prompt"] == prompt
-
-
-def test_document_lifecycle_serializes_callbacks(tmp_path):
-    store = AgentArtifactStore(tmp_path / "artifacts")
-    with store.document_lifecycle("doc-1"):
-        store.save(_document())
-    assert store.load("doc-1")[0].doc_id == "doc-1"
 
 
 def test_unsupported_platform_capability_is_stable(tmp_path, monkeypatch):
