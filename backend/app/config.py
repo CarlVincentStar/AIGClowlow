@@ -24,6 +24,37 @@ class Settings(BaseSettings):
     # How often the background lifespan loop sweeps expired documents/tasks so
     # sensitive data is reclaimed even when the server is idle (no new uploads).
     cleanup_interval_seconds: int = Field(default=300, alias="CLEANUP_INTERVAL_SECONDS")
+    agent_runtime_enabled: bool = Field(default=False, alias="AGENT_RUNTIME_ENABLED")
+    agent_db_path: Path = Field(
+        default=Path("backend/data/agent_runs.sqlite3"), alias="AGENT_DB_PATH"
+    )
+    agent_data_dir: Path = Field(
+        default=Path("backend/data/agent_artifacts"), alias="AGENT_DATA_DIR"
+    )
+    agent_planner: str = Field(default="deterministic", alias="AGENT_PLANNER")
+    agent_planner_base_url: str = Field(default="", alias="AGENT_PLANNER_BASE_URL")
+    agent_planner_api_key: str = Field(default="", alias="AGENT_PLANNER_API_KEY")
+    agent_planner_model: str = Field(default="", alias="AGENT_PLANNER_MODEL")
+    agent_max_steps: int = Field(default=40, ge=1, le=40, alias="AGENT_MAX_STEPS")
+    agent_max_planner_calls: int = Field(
+        default=20, ge=1, le=20, alias="AGENT_MAX_PLANNER_CALLS"
+    )
+    agent_max_replans: int = Field(default=5, ge=0, le=5, alias="AGENT_MAX_REPLANS")
+    agent_max_no_progress: int = Field(
+        default=3, ge=1, le=3, alias="AGENT_MAX_NO_PROGRESS"
+    )
+    agent_max_wall_seconds: int = Field(
+        default=900, ge=10, le=900, alias="AGENT_MAX_WALL_SECONDS"
+    )
+    agent_audit_retention_hours: int | None = Field(
+        default=None, ge=0, alias="AGENT_AUDIT_RETENTION_HOURS"
+    )
+
+    @field_validator("agent_db_path", "agent_data_dir", mode="after")
+    @classmethod
+    def _resolve_agent_path(cls, value: Path) -> Path:
+        repo_root = Path(__file__).resolve().parents[2]
+        return value if value.is_absolute() else (repo_root / value).resolve()
 
     @field_validator("rewrite_candidates_standard", "rewrite_candidates_strong", mode="before")
     @classmethod
