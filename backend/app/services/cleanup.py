@@ -52,5 +52,7 @@ def cleanup_expired_items(now: float | None = None) -> None:
         ]
         for task_id in linked_terminal_task_ids:
             delete_task(task_id)
+        # Keep document deletion centralized so registered durable-artifact and
+        # repository hooks run for every retention-driven deletion.
         delete_document(doc_id)
         remove_history_item(doc_id)

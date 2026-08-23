@@ -6,6 +6,8 @@ from io import BytesIO
 from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 
+from app.agent.artifacts import AgentArtifactStore
+from app.agent.repository import AgentRepository
 from app.config import update_runtime_settings
 from app.main import _retention_cleanup_loop, app
 from app.models.document import Document, Segment
@@ -20,6 +22,10 @@ from app.services.store import (
     get_task,
     save_document,
     save_task,
+)
+from app.services.store import (
+    clear_document_delete_hooks,
+    register_document_delete_hook,
 )
 from app.services.usage_history import history_items, record_document_uploaded
 
@@ -321,3 +327,39 @@ def test_delete_document_and_tasks_uses_authoritative_task_storage_key():
     assert deleted is True
     assert tasks_deleted == 1
     assert get_task("storage-key") is None
+
+
+def test_cleanup_invokes_artifact_delete_hook_for_expired_document(tmp_path, monkeypatch):
+    uploaded_at = datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc)
+    document = Document(doc_id="artifact-cleanup-doc", filename="paper.txt", uploaded_at=uploaded_at)
+    artifact_store = AgentArtifactStore(tmp_path / "artifacts")
+    artifact_store.save(document, source_bytes=b"private")
+    register_document_delete_hook(artifact_store.delete)
+    save_document(document)
+    monkeypatch.setenv("RETENTION_HOURS", "0")
+
+    cleanup_expired_items(now=uploaded_at.timestamp())
+
+    assert not artifact_store.document_dir(document.doc_id).exists()
+
+
+def test_document_delete_hooks_dedupe_and_notify_repository_and_artifacts(tmp_path):
+    document = Document(doc_id="hook-doc", filename="paper.txt")
+    artifact_store = AgentArtifactStore(tmp_path / "artifacts")
+    artifact_store.save(document)
+    repository = AgentRepository(tmp_path / "agent.sqlite3")
+    repository.initialize()
+    callbacks = []
+
+    def repository_hook(doc_id):
+        callbacks.append((doc_id, repository.delete_run_links_for_document(doc_id)))
+
+    register_document_delete_hook(artifact_store.delete)
+    register_document_delete_hook(artifact_store.delete)
+    register_document_delete_hook(repository_hook)
+    save_document(document)
+
+    assert delete_document_and_tasks(document.doc_id) == (True, 0)
+    assert callbacks == [(document.doc_id, 0)]
+    assert not artifact_store.document_dir(document.doc_id).exists()
+    clear_document_delete_hooks()

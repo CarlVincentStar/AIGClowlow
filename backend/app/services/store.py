@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
 from app.models.document import Document
 
@@ -9,6 +10,7 @@ TASKS: dict[str, dict] = {}
 # source Word package instead of synthesizing an empty document (which would lose
 # styles, formulas, images, headers/footers, and table formatting).
 DOCUMENT_SOURCES: dict[str, bytes] = {}
+_DOCUMENT_DELETE_HOOKS: list[Callable[[str], None]] = []
 
 # Task lifecycle: a task is "active" until it reaches a terminal status.
 ACTIVE_TASK_STATUSES = frozenset({"queued", "processing"})
@@ -60,7 +62,20 @@ def delete_document(doc_id: str) -> bool:
     """Delete a document and its source bytes, leaving task policy to callers."""
     existed = DOCUMENTS.pop(doc_id, None) is not None
     DOCUMENT_SOURCES.pop(doc_id, None)
+    for hook in tuple(_DOCUMENT_DELETE_HOOKS):
+        hook(doc_id)
     return existed
+
+
+def register_document_delete_hook(hook: Callable[[str], None]) -> None:
+    if not callable(hook):
+        raise TypeError("document delete hook must be callable")
+    if hook not in _DOCUMENT_DELETE_HOOKS:
+        _DOCUMENT_DELETE_HOOKS.append(hook)
+
+
+def clear_document_delete_hooks() -> None:
+    _DOCUMENT_DELETE_HOOKS.clear()
 
 
 def clear_store() -> None:
