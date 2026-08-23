@@ -7,16 +7,41 @@ from app.agent.planners.deterministic import DeterministicPlanner
 @pytest.mark.asyncio
 async def test_deterministic_planner_follows_evidence_sequence(run_snapshot):
     planner = DeterministicPlanner()
-    facts = {}
-    context = PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
+    context = PlannerContext(run=run_snapshot, facts={}, recent_events=[])
     assert (await planner.propose(context)).tool_name == "document.inspect"
-    facts["document.inspect"] = {"editable_ids": [1]}
+    context = PlannerContext(
+        run=run_snapshot, facts={"document.inspect": {"editable_ids": [1]}}, recent_events=[]
+    )
     assert (await planner.propose(context)).tool_name == "diagnostics.run"
-    facts["diagnostics.run"] = {"recommended_scope": [1]}
+    context = PlannerContext(
+        run=run_snapshot,
+        facts={
+            "document.inspect": {"editable_ids": [1]},
+            "diagnostics.run": {"recommended_scope": [1]},
+        },
+        recent_events=[],
+    )
     assert (await planner.propose(context)).tool_name == "rewrite.propose_scope"
-    facts["rewrite.propose_scope"] = {"proposed_ids": [1]}
+    context = PlannerContext(
+        run=run_snapshot,
+        facts={
+            "document.inspect": {"editable_ids": [1]},
+            "diagnostics.run": {"recommended_scope": [1]},
+            "rewrite.propose_scope": {"proposed_ids": [1]},
+        },
+        recent_events=[],
+    )
     assert (await planner.propose(context)).tool_name == "rewrite.generate_candidates"
-    facts["rewrite.generate_candidates"] = {"generated_ids": [1]}
+    context = PlannerContext(
+        run=run_snapshot,
+        facts={
+            "document.inspect": {"editable_ids": [1]},
+            "diagnostics.run": {"recommended_scope": [1]},
+            "rewrite.propose_scope": {"proposed_ids": [1]},
+            "rewrite.generate_candidates": {"generated_ids": [1]},
+        },
+        recent_events=[],
+    )
     assert (await planner.propose(context)).tool_name == "quality.evaluate"
 
 
@@ -38,6 +63,7 @@ def _quality(**overrides):
         "retryable_ids": [],
         "review_ids": [],
         "passed_ids": [1],
+        "evaluated_ids": [1],
     }
     values.update(overrides)
     return values
@@ -152,6 +178,62 @@ async def test_quality_requires_exact_evaluated_scope_coverage(run_snapshot):
     )
     assert result.action == "request_human"
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["generated", "segment_ids"])
+async def test_deterministic_planner_rejects_generate_scope_aliases(run_snapshot, alias):
+    facts = {
+        "document.inspect": {"editable_ids": [1]},
+        "diagnostics.run": {"recommended_scope": [1]},
+        "rewrite.propose_scope": {"proposed_ids": [1]},
+        "rewrite.generate_candidates": {alias: [1]},
+    }
+    result = await DeterministicPlanner().propose(
+        PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
+    )
+    assert result.action == "request_human"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["proposed_scope", "segment_ids"])
+async def test_deterministic_planner_rejects_proposed_scope_aliases(run_snapshot, alias):
+    facts = {
+        "document.inspect": {"editable_ids": [1]},
+        "diagnostics.run": {"recommended_scope": [1]},
+        "rewrite.propose_scope": {alias: [1]},
+    }
+    result = await DeterministicPlanner().propose(
+        PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
+    )
+    assert result.action == "request_human"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["evaluated_scope", "segment_ids"])
+async def test_deterministic_planner_rejects_quality_scope_aliases(run_snapshot, alias):
+    quality = _quality(**{alias: [1]})
+    result = await DeterministicPlanner().propose(
+        PlannerContext(
+            run=run_snapshot,
+            facts={"quality.evaluate": quality},
+            recent_events=[],
+        )
+    )
+    assert result.action == "request_human"
+
+
+@pytest.mark.asyncio
+async def test_deterministic_planner_rejects_canonical_scope_alias_conflict(run_snapshot):
+    facts = {
+        "document.inspect": {"editable_ids": [1]},
+        "diagnostics.run": {"recommended_scope": [1]},
+        "rewrite.propose_scope": {"proposed_ids": [1], "segment_ids": [1]},
+    }
+    result = await DeterministicPlanner().propose(
+        PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
+    )
+    assert result.action == "request_human"
+
     run = run_snapshot.model_copy(
         update={
             "constraints": run_snapshot.constraints.model_copy(
@@ -184,6 +266,7 @@ async def test_deterministic_planner_retries_only_retryable_safe_ids(run_snapsho
             "passed_ids": [],
             "review_ids": [],
             "hard_failure_ids": [],
+            "evaluated_ids": [1],
         },
     }
     result = await DeterministicPlanner(candidate_count=2).propose(
@@ -230,7 +313,7 @@ async def test_deterministic_planner_caps_batches_and_ignores_fact_candidate_cou
 
 @pytest.mark.asyncio
 async def test_deterministic_planner_finishes_after_quality_pass(run_snapshot):
-    facts = {"quality.evaluate": {"passed_ids": [1], "retryable_ids": [], "review_ids": [], "hard_failure_ids": []}}
+    facts = {"quality.evaluate": _quality()}
     result = await DeterministicPlanner().propose(
         PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
     )
@@ -265,6 +348,71 @@ async def test_deterministic_planner_halts_outside_scope_retry_evidence(run_snap
 
 
 @pytest.mark.asyncio
+async def test_retry_fact_replaces_old_quality_and_requires_complete_evidence(run_snapshot):
+    facts = {
+        "quality.evaluate": _quality(retryable_ids=[1], passed_ids=[]),
+        "rewrite.retry_segments": {
+            "retried_ids": [1],
+            "hard_failure_ids": [],
+            "retryable_ids": [],
+            "review_ids": [],
+            "passed_ids": [1],
+        },
+    }
+    result = await DeterministicPlanner().propose(
+        PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
+    )
+    assert result.action == "finish"
+    facts["rewrite.retry_segments"]["passed_ids"] = []
+    result = await DeterministicPlanner().propose(
+        PlannerContext(run=run_snapshot, facts=facts, recent_events=[])
+    )
+    assert result.action == "request_human"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["hard_failure_ids", "retryable_ids", "review_ids", "passed_ids"])
+async def test_retry_fact_requires_complete_classifications(run_snapshot, key):
+    retry = {
+        "retried_ids": [1],
+        "hard_failure_ids": [],
+        "retryable_ids": [],
+        "review_ids": [],
+        "passed_ids": [1],
+    }
+    del retry[key]
+    result = await DeterministicPlanner().propose(
+        PlannerContext(
+            run=run_snapshot,
+            facts={"quality.evaluate": _quality(), "rewrite.retry_segments": retry},
+            recent_events=[],
+        )
+    )
+    assert result.action == "request_human"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["hard_failure_ids", "retryable_ids", "review_ids"])
+async def test_retry_fact_nonpassing_classifications_require_human(run_snapshot, key):
+    retry = {
+        "retried_ids": [1],
+        "hard_failure_ids": [],
+        "retryable_ids": [],
+        "review_ids": [],
+        "passed_ids": [],
+    }
+    retry[key] = [1]
+    result = await DeterministicPlanner().propose(
+        PlannerContext(
+            run=run_snapshot,
+            facts={"quality.evaluate": _quality(), "rewrite.retry_segments": retry},
+            recent_events=[],
+        )
+    )
+    assert result.action == "request_human"
+
+
+@pytest.mark.asyncio
 async def test_deterministic_planner_is_deterministic_and_does_not_mutate_context(run_snapshot):
     facts = {"document.inspect": {"editable_ids": [1]}}
     events = []
@@ -274,3 +422,31 @@ async def test_deterministic_planner_is_deterministic_and_does_not_mutate_contex
     second = await DeterministicPlanner().propose(context)
     assert first == second
     assert repr((facts, events)) == before
+
+
+def test_planner_context_defensively_copies_and_freezes_inputs(run_snapshot):
+    from app.agent.domain import AgentEvent
+
+    source_facts = {"document.inspect": {"editable_ids": [1]}}
+    source_events = [
+        AgentEvent(
+            run_id="run-1",
+            sequence=1,
+            step_id="step-1",
+            event_type="run.created",
+            summary="Created.",
+        )
+    ]
+    context = PlannerContext(run=run_snapshot, facts=source_facts, recent_events=source_events)
+    source_facts["document.inspect"]["editable_ids"].append(999)
+    source_events.append(source_events[0])
+    run_snapshot.status = "completed"
+    assert list(context.facts["document.inspect"]["editable_ids"]) == [1]
+    assert len(context.recent_events) == 1
+    assert context.run.status == "planning"
+    with pytest.raises(TypeError):
+        context.facts["new"] = {}
+    with pytest.raises(TypeError):
+        context.facts["document.inspect"]["editable_ids"].append(2)
+    with pytest.raises(TypeError):
+        context.recent_events.append(source_events[0])

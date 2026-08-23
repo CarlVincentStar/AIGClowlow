@@ -3,7 +3,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from app.agent.domain import PlannerDecision, RunUsage
-from app.agent.policy import AgentPolicy, PolicyContext
+from app.agent.policy import AgentPolicy, PolicyContext, provider_call_allowed
 
 
 def decision(tool: str, arguments: dict) -> PlannerDecision:
@@ -39,7 +39,7 @@ def test_policy_allows_authorized_batch_with_remaining_budget(run_snapshot):
     assert result.provider_call_cost == 1
 
 
-@pytest.mark.parametrize("value", [True, "1", 1.0, -1, [1, 1], list(range(21)), None, {"id": 1}])
+@pytest.mark.parametrize("value", [True, "1", 1.0, -1, [1, 1], None, {"id": 1}])
 def test_policy_rejects_malformed_segment_ids_without_raising(run_snapshot, value):
     result = AgentPolicy().evaluate(
         run_snapshot,
@@ -47,8 +47,39 @@ def test_policy_rejects_malformed_segment_ids_without_raising(run_snapshot, valu
         PolicyContext(),
     )
     assert result.allowed is False
-    assert result.code in {"invalid_arguments", "batch_limit_exceeded", "protected_scope"}
+    assert result.code == "invalid_arguments"
     assert "secret" not in result.message
+
+
+def test_policy_rejects_oversized_authorized_batch_with_exact_code(run_snapshot):
+    run = run_snapshot.model_copy(
+        update={
+            "constraints": run_snapshot.constraints.model_copy(
+                update={"protected_seg_ids": (), "authorized_editable_ids": tuple(range(21))}
+            )
+        }
+    )
+    result = AgentPolicy().evaluate(
+        run,
+        decision("rewrite.generate_candidates", {"segment_ids": list(range(21)), "candidate_count": 1}),
+        PolicyContext(),
+    )
+    assert result.code == "batch_limit_exceeded"
+
+
+def test_policy_segment_scope_denials_have_exact_codes(run_snapshot):
+    protected = AgentPolicy().evaluate(
+        run_snapshot,
+        decision("rewrite.generate_candidates", {"segment_ids": [2], "candidate_count": 1}),
+        PolicyContext(),
+    )
+    unauthorized = AgentPolicy().evaluate(
+        run_snapshot,
+        decision("rewrite.generate_candidates", {"segment_ids": [999], "candidate_count": 1}),
+        PolicyContext(),
+    )
+    assert protected.code == "protected_scope"
+    assert unauthorized.code == "unauthorized_scope"
 
 
 def test_policy_checks_protected_before_unauthorized(run_snapshot):
@@ -72,14 +103,23 @@ def test_policy_global_guards_have_stable_precedence(run_snapshot, context, code
     assert (result.allowed, result.code, result.provider_call_cost) == (False, code, 0)
 
 
-@pytest.mark.parametrize("status", ["completed", "completed_with_errors", "cancelled", "failed", "paused"])
-def test_policy_rejects_terminal_or_paused_runs(run_snapshot, status):
+@pytest.mark.parametrize("status", ["completed", "completed_with_errors", "cancelled", "failed"])
+def test_policy_rejects_terminal_runs_with_exact_code(run_snapshot, status):
     result = AgentPolicy().evaluate(
         run_snapshot.model_copy(update={"status": status}),
         decision("document.inspect", {}),
         PolicyContext(),
     )
-    assert result.code in {"terminal_run", "run_paused"}
+    assert result.code == "terminal_run"
+
+
+def test_policy_rejects_paused_run_with_exact_code(run_snapshot):
+    result = AgentPolicy().evaluate(
+        run_snapshot.model_copy(update={"status": "paused"}),
+        decision("document.inspect", {}),
+        PolicyContext(),
+    )
+    assert result.code == "run_paused"
 
 
 def test_policy_rejects_pause_and_cancel_requests(run_snapshot):
@@ -146,6 +186,26 @@ def test_policy_rejects_provider_budget_and_computes_retry_default(run_snapshot)
         PolicyContext(),
     )
     assert retry.allowed and retry.provider_call_cost == 1
+
+
+@pytest.mark.parametrize("tool", ["rewrite.generate_candidates", "rewrite.retry_segments"])
+@pytest.mark.parametrize("requested", [2, 3])
+def test_policy_freezes_explicit_candidate_count_to_configured_limit(run_snapshot, tool, requested):
+    result = AgentPolicy(candidate_count=1).evaluate(
+        run_snapshot,
+        decision(tool, {"segment_ids": [1], "candidate_count": requested}),
+        PolicyContext(),
+    )
+    assert result.code == "invalid_arguments"
+    assert result.provider_call_cost == 0
+
+
+def test_provider_call_allowed_is_a_pure_single_call_gate(run_snapshot):
+    assert provider_call_allowed(run_snapshot.model_copy(update={"usage": RunUsage(provider_calls=2)}))
+    assert not provider_call_allowed(run_snapshot.model_copy(update={"usage": RunUsage(provider_calls=3)}))
+    assert not provider_call_allowed(run_snapshot.model_copy(update={"usage": RunUsage(provider_calls=4)}))
+    assert provider_call_allowed(run_snapshot, reserved_calls=2)
+    assert not provider_call_allowed(run_snapshot, reserved_calls=3)
 
 
 def test_policy_control_actions_are_allowed_and_empty_cost(run_snapshot):

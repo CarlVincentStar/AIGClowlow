@@ -35,6 +35,8 @@ _MAX_CANDIDATE_COUNT = 3
 
 @dataclass(frozen=True)
 class PolicyResult:
+    """Stable policy outcome; cost is this plan's first candidate round only."""
+
     allowed: bool
     code: str
     message: str
@@ -116,6 +118,30 @@ def _candidate_count(
     if type(value) is not int or not 1 <= value <= _MAX_CANDIDATE_COUNT:
         return None
     return value
+
+
+def provider_call_allowed(
+    run: AgentRunSnapshot, reserved_calls: int = 0
+) -> bool:
+    """Pure single-provider-call budget decision.
+
+    This only evaluates the repository-owned snapshot and reservation count;
+    it does not reserve anything or execute a provider. Task 7/8 must perform
+    an atomic gate immediately before every provider rewrite (including
+    candidates, tenacity retries, and concurrent work), then re-check cancel.
+    ``provider_call_cost`` is the planned first-round candidate cost, not a
+    reservation for later retry attempts.
+    """
+    if type(reserved_calls) is not int or reserved_calls < 0:
+        return False
+    if run.cancel_requested or run.pause_requested or run.status in _TERMINAL_STATES | {"paused"}:
+        return False
+    return run.usage.provider_calls + reserved_calls + 1 <= run.budget.max_provider_calls
+
+
+def can_start_provider_call(run: AgentRunSnapshot, reserved_calls: int = 0) -> bool:
+    """Public spelling for callers that gate one provider attempt."""
+    return provider_call_allowed(run, reserved_calls)
 
 
 class AgentPolicy:
@@ -209,7 +235,7 @@ class AgentPolicy:
                     required=tool_name == "rewrite.generate_candidates",
                     default=self._candidate_count,
                 )
-                if count is None:
+                if count is None or count > self._candidate_count:
                     return _result("invalid_arguments")
                 cost = len(ids) * count
 
@@ -218,4 +244,11 @@ class AgentPolicy:
         return _result("allowed", allowed=True, cost=cost)
 
 
-__all__ = ["ALLOWED_TOOLS", "AgentPolicy", "PolicyContext", "PolicyResult"]
+__all__ = [
+    "ALLOWED_TOOLS",
+    "AgentPolicy",
+    "PolicyContext",
+    "PolicyResult",
+    "can_start_provider_call",
+    "provider_call_allowed",
+]
