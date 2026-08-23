@@ -1,17 +1,17 @@
 from __future__ import annotations
 
 import json
+import re
+from ipaddress import ip_address
 from math import isfinite
 from typing import Any
 
 import httpx
-from pydantic import ValidationError
 
 from app.config import Settings
 
 from ..domain import PlannerDecision
 from ..policy import ALLOWED_TOOLS
-from ..redaction import redact_event_payload
 from .base import Planner, PlannerContext
 from .deterministic import DeterministicPlanner
 
@@ -21,6 +21,88 @@ _REQUEST_ERROR = "planner request failed"
 _OUTPUT_ERROR = "invalid structured output"
 _MAX_RESPONSE_BYTES = 65_536
 _MAX_DECISION_CHARS = 16_384
+_MAX_ID = 2_147_483_647
+_MAX_FACT_IDS = 5_000
+_MAX_PUBLIC_GOAL_CHARS = 500
+_MAX_BATCH_SIZE = 20
+_MAX_CANDIDATE_COUNT = 3
+_MAX_ATTEMPTS = 3
+_VALID_STATUSES = frozenset({"succeeded", "partial", "rejected", "failed"})
+_EVENT_SUMMARIES = {
+    "run.created": "Run created.",
+    "plan.proposed": "Plan proposed.",
+    "policy.approved": "Policy approved the action.",
+    "policy.rejected": "Policy rejected the action.",
+    "tool.started": "Tool started.",
+    "tool.completed": "Tool completed.",
+    "tool.failed": "Tool failed.",
+    "checkpoint.requested": "Human checkpoint requested.",
+    "checkpoint.resolved": "Human checkpoint resolved.",
+    "run.pause_requested": "Run pause requested.",
+    "run.paused": "Run paused.",
+    "run.resumed": "Run resumed.",
+    "run.cancel_requested": "Run cancellation requested.",
+    "run.cancelled": "Run cancelled.",
+    "run.completed": "Run completed.",
+    "run.completed_with_errors": "Run completed with errors.",
+    "run.failed": "Run failed.",
+}
+_FACT_ID_FIELDS = {
+    "document.inspect": frozenset({"editable_ids", "protected_seg_ids"}),
+    "diagnostics.run": frozenset(
+        {"recommended_scope", "hard_failure_ids", "review_ids"}
+    ),
+    "rewrite.propose_scope": frozenset({"proposed_ids"}),
+    "rewrite.generate_candidates": frozenset({"generated_ids", "failed_ids"}),
+    "quality.evaluate": frozenset(
+        {
+            "evaluated_ids",
+            "hard_failure_ids",
+            "retryable_ids",
+            "review_ids",
+            "passed_ids",
+        }
+    ),
+    "rewrite.retry_segments": frozenset(
+        {
+            "retried_ids",
+            "hard_failure_ids",
+            "retryable_ids",
+            "review_ids",
+            "passed_ids",
+        }
+    ),
+}
+_FACT_COUNT_FIELDS = {
+    "document.inspect": frozenset(
+        {"segment_count", "editable_count", "protected_count"}
+    ),
+    "diagnostics.run": frozenset({"finding_count"}),
+    "rewrite.propose_scope": frozenset({"proposed_count"}),
+    "rewrite.generate_candidates": frozenset(
+        {"generated_count", "failed_count", "candidate_count"}
+    ),
+    "quality.evaluate": frozenset({"evaluated_count"}),
+    "rewrite.retry_segments": frozenset({"retried_count", "failed_count"}),
+}
+_FACT_BOOL_FIELDS = {
+    "document.inspect": frozenset({"style_sample_configured"}),
+    "diagnostics.run": frozenset({"evidence_available"}),
+    "rewrite.propose_scope": frozenset(),
+    "rewrite.generate_candidates": frozenset(),
+    "quality.evaluate": frozenset(),
+    "rewrite.retry_segments": frozenset(),
+}
+_ROOT_DECISION_KEYS = frozenset(
+    {
+        "schema_version",
+        "action",
+        "tool_name",
+        "arguments",
+        "reason_summary",
+        "expected_observation",
+    }
+)
 
 
 class PlannerConfigurationError(ValueError):
@@ -40,6 +122,15 @@ def _valid_server_text(value: Any, *, max_length: int) -> bool:
     )
 
 
+def _valid_bearer_key(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 4_096
+        and all(33 <= ord(character) <= 126 for character in value)
+        and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", value) is not None
+    )
+
+
 def _validated_base_url(value: Any) -> str:
     if not _valid_server_text(value, max_length=2_048):
         raise PlannerConfigurationError(_CONFIGURATION_ERROR)
@@ -48,13 +139,23 @@ def _validated_base_url(value: Any) -> str:
     except (TypeError, ValueError, httpx.InvalidURL):
         raise PlannerConfigurationError(_CONFIGURATION_ERROR) from None
     if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.host
+        not parsed.host
         or parsed.username
         or parsed.password
         or parsed.query
         or parsed.fragment
     ):
+        raise PlannerConfigurationError(_CONFIGURATION_ERROR)
+    if parsed.scheme == "http":
+        is_loopback = parsed.host == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ip_address(parsed.host).is_loopback
+            except ValueError:
+                is_loopback = False
+        if not is_loopback:
+            raise PlannerConfigurationError(_CONFIGURATION_ERROR)
+    elif parsed.scheme != "https":
         raise PlannerConfigurationError(_CONFIGURATION_ERROR)
     return value.rstrip("/")
 
@@ -70,30 +171,112 @@ def _validated_timeout(value: Any) -> int | float:
     return value
 
 
-def _scrub_credential(value: Any, credential: str) -> Any:
-    if isinstance(value, str):
-        return value.replace(credential, "[REDACTED]")
-    if isinstance(value, dict):
-        scrubbed: dict[Any, Any] = {}
-        for key, item in value.items():
-            output_key = _scrub_credential(key, credential)
-            if output_key in scrubbed:
-                suffix = 2
-                while f"{output_key}~{suffix}" in scrubbed:
-                    suffix += 1
-                output_key = f"{output_key}~{suffix}"
-            scrubbed[output_key] = _scrub_credential(item, credential)
-        return scrubbed
-    if isinstance(value, (list, tuple)):
-        return [_scrub_credential(item, credential) for item in value]
+def _validated_limit(value: Any, *, upper: int) -> int:
+    if type(value) is not int or not 1 <= value <= upper:
+        raise PlannerConfigurationError(_CONFIGURATION_ERROR)
     return value
 
 
-def _decision_schema() -> dict[str, Any]:
-    return PlannerDecision.model_json_schema()
+def _closed_object(properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
 
 
-def _system_contract() -> dict[str, Any]:
+def _decision_schema(*, candidate_count: int, batch_size: int) -> dict[str, Any]:
+    segment_ids = {
+        "type": "array",
+        "items": {"type": "integer", "minimum": 0, "maximum": _MAX_ID},
+        "minItems": 1,
+        "maxItems": batch_size,
+        "uniqueItems": True,
+    }
+    arguments = {
+        "oneOf": [
+            _closed_object({}),
+            _closed_object({"segment_ids": segment_ids}),
+            _closed_object(
+                {
+                    "segment_ids": segment_ids,
+                    "candidate_count": {
+                        "type": "integer",
+                        "minimum": candidate_count,
+                        "maximum": candidate_count,
+                    },
+                }
+            ),
+        ]
+    }
+    return _closed_object(
+        {
+            "schema_version": {"type": "string", "enum": ["1"]},
+            "action": {
+                "type": "string",
+                "enum": ["call_tool", "request_human", "finish"],
+            },
+            "tool_name": {
+                "anyOf": [
+                    {"type": "string", "enum": sorted(ALLOWED_TOOLS)},
+                    {"type": "null"},
+                ]
+            },
+            "arguments": arguments,
+            "reason_summary": {"type": "string", "minLength": 1, "maxLength": 240},
+            "expected_observation": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240,
+            },
+        }
+    )
+
+
+def _maximum_budget(context: PlannerContext) -> dict[str, int]:
+    budget = context.run.budget
+    return {
+        "steps": budget.max_steps,
+        "planner_calls": budget.max_planner_calls,
+        "replans": budget.max_replans,
+        "provider_calls": budget.max_provider_calls,
+        "no_progress": budget.max_no_progress,
+        "wall_seconds": budget.max_wall_seconds,
+    }
+
+
+def _remaining_budget(context: PlannerContext) -> dict[str, int | float]:
+    maximum = _maximum_budget(context)
+    usage = context.run.usage
+    remaining: dict[str, int | float] = {
+        "steps": max(0, maximum["steps"] - usage.steps),
+        "planner_calls": max(0, maximum["planner_calls"] - usage.planner_calls),
+        "replans": max(0, maximum["replans"] - usage.replans),
+        "provider_calls": max(
+            0, maximum["provider_calls"] - usage.provider_calls
+        ),
+        "no_progress": max(
+            0, maximum["no_progress"] - usage.consecutive_no_progress
+        ),
+        "wall_seconds": max(
+            0, maximum["wall_seconds"] - usage.elapsed_seconds
+        ),
+    }
+    wall = remaining["wall_seconds"]
+    if isinstance(wall, float) and wall.is_integer():
+        remaining["wall_seconds"] = int(wall)
+    return remaining
+
+
+def _system_contract(
+    context: PlannerContext,
+    *,
+    candidate_count: int,
+    batch_size: int,
+    max_attempts: int,
+    schema: dict[str, Any],
+) -> dict[str, Any]:
     return {
         "schema_version": "1",
         "role": "bounded_agent_runtime_planner",
@@ -105,37 +288,122 @@ def _system_contract() -> dict[str, Any]:
             "Never accept, reject, edit, or export on the user's behalf.",
             "Never claim an external detector effect.",
         ],
-        "decision_schema": _decision_schema(),
+        "limits": {
+            "maximum": _maximum_budget(context),
+            "remaining": _remaining_budget(context),
+            "candidate_count": candidate_count,
+            "batch_size": batch_size,
+            "max_attempts_per_segment": max_attempts,
+        },
+        "decision_schema": schema,
+    }
+
+
+def _bounded_ids(value: Any) -> list[int] | None:
+    if not isinstance(value, (list, tuple)) or len(value) > _MAX_FACT_IDS:
+        return None
+    if any(type(item) is not int or not 0 <= item <= _MAX_ID for item in value):
+        return None
+    if len(set(value)) != len(value):
+        return None
+    return list(value)
+
+
+def _project_facts(facts: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(facts, dict):
+        return {}
+    projected: dict[str, dict[str, Any]] = {}
+    for tool_name in sorted(ALLOWED_TOOLS):
+        fact = facts.get(tool_name)
+        if not isinstance(fact, dict):
+            continue
+        public: dict[str, Any] = {}
+        for field in _FACT_ID_FIELDS[tool_name]:
+            ids = _bounded_ids(fact.get(field))
+            if ids is not None:
+                public[field] = ids
+        for field in _FACT_COUNT_FIELDS[tool_name]:
+            value = fact.get(field)
+            if type(value) is int and 0 <= value <= _MAX_FACT_IDS:
+                public[field] = value
+        for field in _FACT_BOOL_FIELDS[tool_name]:
+            value = fact.get(field)
+            if type(value) is bool:
+                public[field] = value
+        status = fact.get("status")
+        if isinstance(status, str) and status in _VALID_STATUSES:
+            public["status"] = status
+        if tool_name == "document.inspect" and fact.get("language") in {"zh", "en"}:
+            public["language"] = fact["language"]
+        projected[tool_name] = public
+    return projected
+
+
+_AUTHORIZATION_BEARER = re.compile(
+    r"(?i)\bauthorization\s*[:=]\s*bearer\s+[^\s,;]+"
+)
+_BEARER = re.compile(r"(?i)\bbearer\s+[^\s,;]+")
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)\b(api[_-]?key|authorization|token|secret|password)\s*[:=]\s*[^\s,;]+"
+)
+
+
+def _redacted_goal(goal: str, credential: str) -> str:
+    value = goal.replace(credential, "[REDACTED]")
+    value = _AUTHORIZATION_BEARER.sub("authorization=[REDACTED]", value)
+    value = _BEARER.sub("Bearer [REDACTED]", value)
+    value = _CREDENTIAL_ASSIGNMENT.sub(
+        lambda match: f"{match.group(1)}=[REDACTED]", value
+    )
+    return value[:_MAX_PUBLIC_GOAL_CHARS]
+
+
+def _public_constraints(context: PlannerContext) -> dict[str, Any]:
+    constraints = context.run.constraints
+    return {
+        "language": constraints.language,
+        "strength": constraints.strength,
+        "preset": constraints.preset,
+        "protected_term_count": len(constraints.protected_terms),
+        "protected_seg_ids": list(constraints.protected_seg_ids),
+        "authorized_editable_ids": list(constraints.authorized_editable_ids),
+        "style_profile": constraints.style_profile,
+        "change_density": constraints.change_density,
+        "style_sample_configured": constraints.style_sample_configured,
     }
 
 
 def _public_context(context: PlannerContext, credential: str) -> dict[str, Any]:
-    redacted_facts, _status = redact_event_payload(context.facts)
-    events = [
-        {
-            "sequence": event.sequence,
-            "event_type": event.event_type,
-            "summary": event.summary,
-            "evidence_refs": list(event.evidence_refs),
-            "redaction_status": event.redaction_status,
-        }
-        for event in context.recent_events
-    ]
+    events = []
+    for event in context.recent_events:
+        summary = _EVENT_SUMMARIES.get(event.event_type)
+        if summary is not None:
+            events.append(
+                {
+                    "sequence": event.sequence,
+                    "event_type": event.event_type,
+                    "summary": summary,
+                }
+            )
     public: dict[str, Any] = {
         "schema_version": "1",
         "run": {
             "status": context.run.status,
             "plan_revision": context.run.plan_revision,
-            "constraints": context.run.constraints.model_dump(mode="json"),
+            "goal": _redacted_goal(context.run.goal, credential),
+            "constraints": _public_constraints(context),
             "budget": context.run.budget.model_dump(mode="json"),
             "usage": context.run.usage.model_dump(mode="json"),
         },
-        "facts": redacted_facts,
+        "remaining_budget": _remaining_budget(context),
+        "facts": _project_facts(context.facts),
         "recent_event_summaries": events,
     }
     if context.validation_error is not None:
-        public["validation_error"] = context.validation_error
-    return _scrub_credential(public, credential)
+        public["validation_error"] = (
+            "Previous planner output failed structured validation."
+        )
+    return public
 
 
 def _json_content(value: Any) -> str:
@@ -160,12 +428,48 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _parse_decision(response: httpx.Response) -> PlannerDecision:
+def _validate_transport_decision(
+    decoded: Any, *, candidate_count: int, batch_size: int
+) -> dict[str, Any]:
+    if not isinstance(decoded, dict) or set(decoded) != _ROOT_DECISION_KEYS:
+        raise ValueError("exact decision object required")
+    tool_name = decoded["tool_name"]
+    if tool_name is not None and tool_name not in ALLOWED_TOOLS:
+        raise ValueError("tool is outside the transport allowlist")
+    arguments = decoded["arguments"]
+    if not isinstance(arguments, dict):
+        raise ValueError("arguments object required")
+    keys = set(arguments)
+    if keys not in (
+        set(),
+        {"segment_ids"},
+        {"segment_ids", "candidate_count"},
+    ):
+        raise ValueError("closed arguments object required")
+    if "segment_ids" in arguments:
+        ids = arguments["segment_ids"]
+        if (
+            not isinstance(ids, list)
+            or not 1 <= len(ids) <= batch_size
+            or any(type(item) is not int or not 0 <= item <= _MAX_ID for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError("bounded unique segment IDs required")
+    if "candidate_count" in arguments:
+        if (
+            type(arguments["candidate_count"]) is not int
+            or arguments["candidate_count"] != candidate_count
+        ):
+            raise ValueError("frozen candidate count required")
+    return decoded
+
+
+def _parse_decision(
+    payload: bytes, *, candidate_count: int, batch_size: int
+) -> PlannerDecision:
     try:
-        if len(response.content) > _MAX_RESPONSE_BYTES:
-            raise ValueError("response too large")
         envelope = json.loads(
-            response.content,
+            payload,
             object_pairs_hook=_reject_duplicate_pairs,
             parse_constant=_reject_constant,
         )
@@ -193,18 +497,45 @@ def _parse_decision(response: httpx.Response) -> PlannerDecision:
             object_pairs_hook=_reject_duplicate_pairs,
             parse_constant=_reject_constant,
         )
-        if not isinstance(decoded, dict):
-            raise ValueError("decision object required")
-        return PlannerDecision.model_validate(decoded)
-    except (
-        UnicodeError,
-        ValueError,
-        TypeError,
-        RecursionError,
-        json.JSONDecodeError,
-        ValidationError,
-    ):
+        validated = _validate_transport_decision(
+            decoded,
+            candidate_count=candidate_count,
+            batch_size=batch_size,
+        )
+        return PlannerDecision.model_validate(validated)
+    except Exception:
         raise PlannerOutputError(_OUTPUT_ERROR) from None
+
+
+async def _read_bounded_response(response: httpx.Response) -> bytes:
+    content_lengths = response.headers.get_list("content-length")
+    if content_lengths:
+        if len(content_lengths) != 1:
+            raise PlannerOutputError(_OUTPUT_ERROR)
+        declared = content_lengths[0]
+        if not declared.isascii() or not declared.isdecimal():
+            raise PlannerOutputError(_OUTPUT_ERROR)
+        if int(declared) > _MAX_RESPONSE_BYTES:
+            raise PlannerOutputError(_OUTPUT_ERROR)
+    payload = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(payload) + len(chunk) > _MAX_RESPONSE_BYTES:
+            raise PlannerOutputError(_OUTPUT_ERROR)
+        payload.extend(chunk)
+    return bytes(payload)
+
+
+class _BorrowedTransport(httpx.AsyncBaseTransport):
+    """Let short-lived clients borrow without closing planner-owned transport."""
+
+    def __init__(self, transport: httpx.AsyncBaseTransport):
+        self._transport = transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        return None
 
 
 class ModelPlanner:
@@ -219,53 +550,111 @@ class ModelPlanner:
         api_key: str,
         model: str,
         timeout: int | float = 60,
+        candidate_count: int = 1,
+        batch_size: int = _MAX_BATCH_SIZE,
+        max_attempts: int = _MAX_ATTEMPTS,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         self._base_url = _validated_base_url(base_url)
-        if not _valid_server_text(api_key, max_length=4_096) or not _valid_server_text(
+        if not _valid_bearer_key(api_key) or not _valid_server_text(
             model, max_length=256
         ):
+            raise PlannerConfigurationError(_CONFIGURATION_ERROR)
+        if transport is not None and not isinstance(transport, httpx.AsyncBaseTransport):
             raise PlannerConfigurationError(_CONFIGURATION_ERROR)
         self._api_key = api_key
         self.model = model
         self.timeout = _validated_timeout(timeout)
+        self.candidate_count = _validated_limit(
+            candidate_count, upper=_MAX_CANDIDATE_COUNT
+        )
+        self.batch_size = _validated_limit(batch_size, upper=_MAX_BATCH_SIZE)
+        self.max_attempts = _validated_limit(max_attempts, upper=_MAX_ATTEMPTS)
         self._transport = transport
+        self._closed = False
 
     async def propose(self, context: PlannerContext) -> PlannerDecision:
-        schema = _decision_schema()
-        body = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": _json_content(_system_contract())},
-                {
-                    "role": "user",
-                    "content": _json_content(_public_context(context, self._api_key)),
-                },
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "planner_decision",
-                    "strict": True,
-                    "schema": schema,
-                },
-            },
-        }
+        if self._closed:
+            raise PlannerOutputError(_REQUEST_ERROR)
         try:
+            schema = _decision_schema(
+                candidate_count=self.candidate_count,
+                batch_size=self.batch_size,
+            )
+            body = {
+                "model": self.model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": _json_content(
+                            _system_contract(
+                                context,
+                                candidate_count=self.candidate_count,
+                                batch_size=self.batch_size,
+                                max_attempts=self.max_attempts,
+                                schema=schema,
+                            )
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": _json_content(
+                            _public_context(context, self._api_key)
+                        ),
+                    },
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "planner_decision",
+                        "strict": True,
+                        "schema": schema,
+                    },
+                },
+            }
+            serialized = _json_content(body)
+            if self._api_key in serialized:
+                raise PlannerOutputError(_REQUEST_ERROR)
+            request_content = serialized.encode("utf-8")
+            client_transport = (
+                _BorrowedTransport(self._transport)
+                if self._transport is not None
+                else None
+            )
             async with httpx.AsyncClient(
                 timeout=self.timeout,
-                transport=self._transport,
+                transport=client_transport,
             ) as client:
-                response = await client.post(
+                async with client.stream(
+                    "POST",
                     f"{self._base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                    json=body,
-                )
-                response.raise_for_status()
-                return _parse_decision(response)
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    content=request_content,
+                ) as response:
+                    response.raise_for_status()
+                    payload = await _read_bounded_response(response)
+            return _parse_decision(
+                payload,
+                candidate_count=self.candidate_count,
+                batch_size=self.batch_size,
+            )
         except PlannerOutputError:
             raise
-        except httpx.HTTPError:
+        except Exception:
+            raise PlannerOutputError(_REQUEST_ERROR) from None
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._transport is None:
+            return
+        try:
+            await self._transport.aclose()
+        except Exception:
             raise PlannerOutputError(_REQUEST_ERROR) from None
 
 
@@ -278,6 +667,9 @@ def get_planner(settings: Settings) -> Planner:
             api_key=settings.agent_planner_api_key,
             model=settings.agent_planner_model,
             timeout=settings.rewrite_timeout,
+            candidate_count=1,
+            batch_size=_MAX_BATCH_SIZE,
+            max_attempts=_MAX_ATTEMPTS,
         )
     raise PlannerConfigurationError("unsupported agent planner")
 

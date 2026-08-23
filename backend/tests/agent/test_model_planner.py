@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import gzip
 from typing import Any
 
 import httpx
@@ -21,6 +22,7 @@ from app.config import Settings
 _VALID_DECISION = {
     "schema_version": "1",
     "action": "finish",
+    "tool_name": None,
     "arguments": {},
     "reason_summary": "Safe terminal state.",
     "expected_observation": "Final review checkpoint.",
@@ -54,30 +56,56 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
         return _completion()
 
     secret = "server-key-do-not-send"
+    run = run_snapshot.model_copy(
+        update={
+            "goal": (
+                f"Rewrite safely. api_key={secret}; token=goal-token; "
+                "password=hunter2; preserve meaning."
+            )
+        }
+    )
     event = AgentEvent(
         run_id=run_snapshot.run_id,
         sequence=1,
         step_id="step-1",
         event_type="tool.completed",
-        summary=f"Public summary with {secret} removed.",
+        summary=f"Untrusted summary with {secret} and segment prose.",
         payload={
             "segment_text": "private paragraph",
             "provider_raw_data": "private provider output",
             "safe_count": 2,
         },
-        evidence_refs=("evidence/report.json",),
+        evidence_refs=(f"evidence/{secret}.json",),
         redaction_status="redacted",
+    )
+    unknown_event = AgentEvent(
+        run_id=run_snapshot.run_id,
+        sequence=2,
+        step_id="step-2",
+        event_type=f"unknown.{secret}",
+        summary=f"Unknown summary {secret}",
+        payload={"safe_count": 2},
+        evidence_refs=(f"unknown/{secret}.json",),
     )
     facts = {
         "document.inspect": {
-            "safe_count": 2,
-            "nested": {
-                "api_key": secret,
-                "segment_text": "private fact paragraph",
-                "safe_note": secret,
-                f"leak-{secret}": "safe value",
-            },
-        }
+            "editable_ids": [1],
+            "editable_count": 1,
+            "style_sample_configured": False,
+            "ordinary_key": "ordinary free text must not leave",
+            f"leak-{secret}": "safe value",
+            "api_key": secret,
+            "segment_text": "private fact paragraph",
+        },
+        "quality.evaluate": {
+            "hard_failure_ids": [],
+            "retryable_ids": [],
+            "review_ids": [],
+            "passed_ids": [1],
+            "status": "succeeded",
+            "comment": f"free string {secret}",
+        },
+        f"unknown.{secret}": {"editable_ids": [1]},
     }
     planner = ModelPlanner(
         base_url="https://planner.example/v1/",
@@ -88,7 +116,12 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
     )
 
     decision = await planner.propose(
-        PlannerContext(run=run_snapshot, facts=facts, recent_events=[event])
+        PlannerContext(
+            run=run,
+            facts=facts,
+            recent_events=[event, unknown_event],
+            validation_error=f"invalid output exposed {secret}",
+        )
     )
 
     assert decision.action == "finish"
@@ -104,28 +137,67 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
     assert system_contract["immutable_rules"]
     assert public_context["run"]["constraints"]["authorized_editable_ids"] == [1]
     assert public_context["run"]["budget"]["max_provider_calls"] == 3
-    assert public_context["facts"]["document.inspect"]["safe_count"] == 2
-    assert public_context["facts"]["document.inspect"]["nested"] == {
-        "api_key": "[REDACTED]",
-        "segment_text": "[REDACTED]",
-        "safe_note": "[REDACTED]",
-        "leak-[REDACTED]": "safe value",
+    assert public_context["run"]["goal"] == (
+        "Rewrite safely. api_key=[REDACTED]; token=[REDACTED]; "
+        "password=[REDACTED]; preserve meaning."
+    )
+    assert len(public_context["run"]["goal"]) <= 500
+    assert public_context["facts"] == {
+        "document.inspect": {
+            "editable_ids": [1],
+            "editable_count": 1,
+            "style_sample_configured": False,
+        },
+        "quality.evaluate": {
+            "hard_failure_ids": [],
+            "retryable_ids": [],
+            "review_ids": [],
+            "passed_ids": [1],
+            "status": "succeeded",
+        },
     }
     assert public_context["recent_event_summaries"] == [
         {
             "sequence": 1,
             "event_type": "tool.completed",
-            "summary": "Public summary with [REDACTED] removed.",
-            "evidence_refs": ["evidence/report.json"],
-            "redaction_status": "redacted",
+            "summary": "Tool completed.",
         }
     ]
+    assert public_context["validation_error"] == (
+        "Previous planner output failed structured validation."
+    )
+    assert public_context["remaining_budget"]["provider_calls"] == 3
+    assert system_contract["limits"] == {
+        "maximum": {
+            "steps": 40,
+            "planner_calls": 20,
+            "replans": 5,
+            "provider_calls": 3,
+            "no_progress": 3,
+            "wall_seconds": 900,
+        },
+        "remaining": {
+            "steps": 40,
+            "planner_calls": 20,
+            "replans": 5,
+            "provider_calls": 3,
+            "no_progress": 3,
+            "wall_seconds": 900,
+        },
+        "candidate_count": 1,
+        "batch_size": 20,
+        "max_attempts_per_segment": 3,
+    }
     serialized = json.dumps(body)
     assert secret not in serialized
     assert "private paragraph" not in serialized
     assert "private fact paragraph" not in serialized
     assert "private provider output" not in serialized
+    assert "ordinary free text" not in serialized
+    assert "goal-token" not in serialized
+    assert "hunter2" not in serialized
     assert "payload" not in public_context["recent_event_summaries"][0]
+    assert "evidence_refs" not in public_context["recent_event_summaries"][0]
     assert "authorization" not in serialized.casefold()
 
 
@@ -148,6 +220,109 @@ async def test_model_planner_uses_configured_timeout(run_snapshot):
     assert seen == {"connect": 23, "read": 23, "write": 23, "pool": 23}
 
 
+def _assert_transport_schema_is_recursively_closed(node: Any) -> None:
+    if isinstance(node, dict):
+        if "properties" in node or node.get("type") == "object":
+            assert node.get("additionalProperties") is False
+            properties = node.get("properties", {})
+            assert set(node.get("required", [])) == set(properties)
+        for value in node.values():
+            _assert_transport_schema_is_recursively_closed(value)
+    elif isinstance(node, list):
+        for value in node:
+            _assert_transport_schema_is_recursively_closed(value)
+
+
+@pytest.mark.asyncio
+async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
+    run_snapshot,
+):
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return _completion()
+
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        candidate_count=3,
+        batch_size=7,
+        max_attempts=2,
+        transport=httpx.MockTransport(handler),
+    )
+    await planner.propose(PlannerContext(run=run_snapshot, facts={}, recent_events=[]))
+
+    schema = seen["response_format"]["json_schema"]["schema"]
+    _assert_transport_schema_is_recursively_closed(schema)
+    assert set(schema["required"]) == {
+        "schema_version",
+        "action",
+        "tool_name",
+        "arguments",
+        "reason_summary",
+        "expected_observation",
+    }
+    tool_enum = schema["properties"]["tool_name"]["anyOf"][0]["enum"]
+    assert set(tool_enum) == _TOOLS
+    assert schema["properties"]["tool_name"]["anyOf"][1] == {"type": "null"}
+    argument_shapes = schema["properties"]["arguments"]["oneOf"]
+    assert [set(shape["properties"]) for shape in argument_shapes] == [
+        set(),
+        {"segment_ids"},
+        {"segment_ids", "candidate_count"},
+    ]
+    segment_ids = argument_shapes[1]["properties"]["segment_ids"]
+    assert segment_ids["minItems"] == 1
+    assert segment_ids["maxItems"] == 7
+    assert segment_ids["uniqueItems"] is True
+    assert segment_ids["items"]["minimum"] == 0
+    assert segment_ids["items"]["maximum"] == 2_147_483_647
+    candidate = argument_shapes[2]["properties"]["candidate_count"]
+    assert candidate == {"type": "integer", "minimum": 3, "maximum": 3}
+
+
+@pytest.mark.asyncio
+async def test_model_planner_computes_remaining_budget_from_snapshot(run_snapshot):
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return _completion()
+
+    run = run_snapshot.model_copy(
+        update={
+            "usage": {
+                "steps": 4,
+                "planner_calls": 2,
+                "replans": 1,
+                "provider_calls": 2,
+                "consecutive_no_progress": 1,
+                "elapsed_seconds": 125,
+            }
+        }
+    )
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
+    await planner.propose(PlannerContext(run=run, facts={}, recent_events=[]))
+    system = json.loads(seen["messages"][0]["content"])
+    public = json.loads(seen["messages"][1]["content"])
+    assert system["limits"]["remaining"] == {
+        "steps": 36,
+        "planner_calls": 18,
+        "replans": 4,
+        "provider_calls": 1,
+        "no_progress": 2,
+        "wall_seconds": 775,
+    }
+    assert public["remaining_budget"] == system["limits"]["remaining"]
+
+
 @pytest.mark.parametrize(
     ("overrides", "sensitive"),
     [
@@ -158,10 +333,18 @@ async def test_model_planner_uses_configured_timeout(run_snapshot):
         ({"base_url": "https://user:password@planner.example/v1"}, "password"),
         ({"base_url": "https://planner.example/v1?key=secret"}, "secret"),
         ({"base_url": "https://planner.example/v1#fragment"}, "fragment"),
+        ({"base_url": "http://planner.example/v1"}, "planner.example"),
+        ({"base_url": "http://localhost.evil/v1"}, "localhost.evil"),
+        ({"base_url": "http://192.168.1.2/v1"}, "192.168.1.2"),
         ({"api_key": ""}, ""),
         ({"api_key": "   "}, "   "),
         ({"api_key": "key\r\ninjected: header"}, "injected"),
         ({"api_key": "key\tvalue"}, "value"),
+        ({"api_key": "key with space"}, "space"),
+        ({"api_key": "密钥"}, "密钥"),
+        ({"api_key": 'key"quoted'}, "quoted"),
+        ({"api_key": "key\\escaped"}, "escaped"),
+        ({"api_key": "key:colon"}, "colon"),
         ({"model": ""}, ""),
         ({"model": "   "}, "   "),
         ({"model": "model\nheader"}, "header"),
@@ -170,6 +353,13 @@ async def test_model_planner_uses_configured_timeout(run_snapshot):
         ({"timeout": -1}, "-1"),
         ({"timeout": True}, "True"),
         ({"timeout": float("inf")}, "inf"),
+        ({"candidate_count": 0}, "0"),
+        ({"candidate_count": 4}, "4"),
+        ({"candidate_count": True}, "True"),
+        ({"batch_size": 0}, "0"),
+        ({"batch_size": 21}, "21"),
+        ({"max_attempts": 0}, "0"),
+        ({"max_attempts": 4}, "4"),
     ],
 )
 def test_model_planner_rejects_invalid_server_configuration(overrides, sensitive):
@@ -178,6 +368,9 @@ def test_model_planner_rejects_invalid_server_configuration(overrides, sensitive
         "api_key": "server-key",
         "model": "planner-model",
         "timeout": 60,
+        "candidate_count": 1,
+        "batch_size": 20,
+        "max_attempts": 3,
     }
     values.update(overrides)
     with pytest.raises(PlannerConfigurationError) as caught:
@@ -185,6 +378,25 @@ def test_model_planner_rejects_invalid_server_configuration(overrides, sensitive
     assert str(caught.value) == "invalid model planner configuration"
     if sensitive:
         assert sensitive not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost/v1",
+        "http://127.0.0.1/v1",
+        "http://127.255.255.254/v1",
+        "http://[::1]/v1",
+        "https://planner.example/v1",
+    ],
+)
+def test_model_planner_allows_https_and_exact_loopback_http(base_url):
+    planner = ModelPlanner(
+        base_url=base_url,
+        api_key="server-key",
+        model="planner-model",
+    )
+    assert planner.name == "model"
 
 
 @pytest.mark.asyncio
@@ -195,6 +407,32 @@ def test_model_planner_rejects_invalid_server_configuration(overrides, sensitive
         "```json\n" + json.dumps(_VALID_DECISION) + "\n```",
         json.dumps([_VALID_DECISION]),
         json.dumps({**_VALID_DECISION, "unexpected": True}),
+        json.dumps({key: value for key, value in _VALID_DECISION.items() if key != "tool_name"}),
+        json.dumps({key: value for key, value in _VALID_DECISION.items() if key != "arguments"}),
+        json.dumps({**_VALID_DECISION, "arguments": {"unknown": True}}),
+        json.dumps(
+            {
+                **_VALID_DECISION,
+                "action": "call_tool",
+                "tool_name": "shell.run",
+            }
+        ),
+        json.dumps(
+            {
+                **_VALID_DECISION,
+                "action": "call_tool",
+                "tool_name": "rewrite.generate_candidates",
+                "arguments": {"segment_ids": [1], "candidate_count": 2},
+            }
+        ),
+        json.dumps(
+            {
+                **_VALID_DECISION,
+                "action": "call_tool",
+                "tool_name": "quality.evaluate",
+                "arguments": {"segment_ids": [1, 1]},
+            }
+        ),
         json.dumps(
             {
                 **_VALID_DECISION,
@@ -298,6 +536,7 @@ async def test_model_planner_maps_http_status_without_leaking_response(run_snaps
         httpx.ConnectError("server-key https://user:pass@planner.example"),
         httpx.ReadTimeout("server-key private request body"),
         httpx.WriteError("server-key private response body"),
+        RuntimeError("server-key runtime transport failure"),
     ],
 )
 async def test_model_planner_maps_transport_errors_to_safe_output_error(
@@ -320,29 +559,213 @@ async def test_model_planner_maps_transport_errors_to_safe_output_error(
 
 
 class _TrackingTransport(httpx.AsyncBaseTransport):
-    def __init__(self, response: httpx.Response):
-        self.response = response
+    def __init__(self, response_factory, close_error: Exception | None = None):
+        self.response_factory = response_factory
+        self.close_error = close_error
         self.closed = False
+        self.close_calls = 0
+        self.calls = 0
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        return self.response
+        self.calls += 1
+        return self.response_factory()
 
     async def aclose(self) -> None:
+        self.close_calls += 1
         self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
 
 
 @pytest.mark.asyncio
-async def test_model_planner_closes_client_resources_on_output_failure(run_snapshot):
-    transport = _TrackingTransport(httpx.Response(200, json={"choices": []}))
+async def test_injected_transport_is_reusable_and_explicit_close_is_idempotent(
+    run_snapshot,
+):
+    transport = _TrackingTransport(_completion)
     planner = ModelPlanner(
         base_url="https://planner.example/v1",
         api_key="server-key",
         model="planner-model",
         transport=transport,
     )
+    context = PlannerContext(run=run_snapshot, facts={}, recent_events=[])
+    assert (await planner.propose(context)).action == "finish"
+    assert (await planner.propose(context)).action == "finish"
+    assert transport.calls == 2
+    assert transport.closed is False
+
+    await planner.aclose()
+    await planner.aclose()
+    assert transport.closed is True
+    assert transport.close_calls == 1
+    with pytest.raises(PlannerOutputError) as caught:
+        await planner.propose(context)
+    assert str(caught.value) == "planner request failed"
+
+
+@pytest.mark.asyncio
+async def test_injected_transport_close_fault_is_stable_and_safe(run_snapshot):
+    transport = _TrackingTransport(
+        _completion,
+        close_error=RuntimeError("server-key private close failure"),
+    )
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=transport,
+    )
+    with pytest.raises(PlannerOutputError) as caught:
+        await planner.aclose()
+    assert str(caught.value) == "planner request failed"
+    assert "server-key" not in str(caught.value)
+    await planner.aclose()
+    assert transport.close_calls == 1
+
+
+class _ChunkStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]):
+        self.chunks = chunks
+        self.yielded = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.yielded += 1
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_stops_immediately_after_decoded_limit(run_snapshot):
+    stream = _ChunkStream([b"x" * 65_537, b"must-not-be-consumed"])
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=stream)
+
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(PlannerOutputError) as caught:
+        await planner.propose(PlannerContext(run=run_snapshot, facts={}, recent_events=[]))
+    assert str(caught.value) == "invalid structured output"
+    assert stream.yielded == 1
+    assert stream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_counts_decompressed_bytes(run_snapshot):
+    stream = _ChunkStream([gzip.compress(b"x" * 70_000)])
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=stream,
+        )
+
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(PlannerOutputError) as caught:
+        await planner.propose(PlannerContext(run=run_snapshot, facts={}, recent_events=[]))
+    assert str(caught.value) == "invalid structured output"
+    assert stream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_content_length_over_limit_is_rejected_before_stream_read(run_snapshot):
+    stream = _ChunkStream([b"must-not-be-consumed"])
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Length": "65537"},
+            stream=stream,
+        )
+
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
     with pytest.raises(PlannerOutputError):
         await planner.propose(PlannerContext(run=run_snapshot, facts={}, recent_events=[]))
-    assert transport.closed is True
+    assert stream.yielded == 0
+    assert stream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_outbound_api_key_collision_fails_before_request(run_snapshot):
+    called = False
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return _completion()
+
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="planner-model",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(PlannerOutputError) as caught:
+        await planner.propose(PlannerContext(run=run_snapshot, facts={}, recent_events=[]))
+    assert str(caught.value) == "planner request failed"
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_unpaired_surrogate_in_context_maps_to_safe_output_error(run_snapshot):
+    called = False
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return _completion()
+
+    run = run_snapshot.model_copy(update={"goal": "unsafe-surrogate-\ud800"})
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(PlannerOutputError) as caught:
+        await planner.propose(PlannerContext(run=run, facts={}, recent_events=[]))
+    assert str(caught.value) == "planner request failed"
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_serialization_runtime_fault_maps_to_safe_output_error(
+    run_snapshot, monkeypatch
+):
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(lambda _request: _completion()),
+    )
+
+    def fail_serialization(*_args, **_kwargs):
+        raise RuntimeError("server-key private serialization value")
+
+    monkeypatch.setattr("app.agent.planners.model.json.dumps", fail_serialization)
+    with pytest.raises(PlannerOutputError) as caught:
+        await planner.propose(PlannerContext(run=run_snapshot, facts={}, recent_events=[]))
+    assert str(caught.value) == "planner request failed"
+    assert "server-key" not in str(caught.value)
 
 
 def test_get_planner_selects_exact_server_configured_implementation():
