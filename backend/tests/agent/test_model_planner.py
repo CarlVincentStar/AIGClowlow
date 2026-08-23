@@ -141,7 +141,7 @@ async def test_model_planner_sends_only_structured_redacted_public_context(run_s
         "Rewrite safely. api_key=[REDACTED]; token=[REDACTED]; "
         "password=[REDACTED]; preserve meaning."
     )
-    assert len(public_context["run"]["goal"]) <= 500
+    assert len(public_context["run"]["goal"]) <= 1_000
     assert public_context["facts"] == {
         "document.inspect": {
             "editable_ids": [1],
@@ -233,6 +233,16 @@ def _assert_transport_schema_is_recursively_closed(node: Any) -> None:
             _assert_transport_schema_is_recursively_closed(value)
 
 
+def _assert_transport_schema_uses_supported_composition(node: Any) -> None:
+    if isinstance(node, dict):
+        assert not ({"oneOf", "allOf", "not", "if", "then", "else"} & set(node))
+        for value in node.values():
+            _assert_transport_schema_uses_supported_composition(value)
+    elif isinstance(node, list):
+        for value in node:
+            _assert_transport_schema_uses_supported_composition(value)
+
+
 @pytest.mark.asyncio
 async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
     run_snapshot,
@@ -256,6 +266,7 @@ async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
 
     schema = seen["response_format"]["json_schema"]["schema"]
     _assert_transport_schema_is_recursively_closed(schema)
+    _assert_transport_schema_uses_supported_composition(schema)
     assert set(schema["required"]) == {
         "schema_version",
         "action",
@@ -267,7 +278,7 @@ async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
     tool_enum = schema["properties"]["tool_name"]["anyOf"][0]["enum"]
     assert set(tool_enum) == _TOOLS
     assert schema["properties"]["tool_name"]["anyOf"][1] == {"type": "null"}
-    argument_shapes = schema["properties"]["arguments"]["oneOf"]
+    argument_shapes = schema["properties"]["arguments"]["anyOf"]
     assert [set(shape["properties"]) for shape in argument_shapes] == [
         set(),
         {"segment_ids"},
@@ -281,6 +292,33 @@ async def test_model_planner_uses_dedicated_recursively_closed_transport_schema(
     assert segment_ids["items"]["maximum"] == 2_147_483_647
     candidate = argument_shapes[2]["properties"]["candidate_count"]
     assert candidate == {"type": "integer", "minimum": 3, "maximum": 3}
+
+
+@pytest.mark.asyncio
+async def test_model_planner_preserves_redacted_goal_beyond_500_characters(
+    run_snapshot,
+):
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return _completion()
+
+    original_goal = "g" * 700 + " token=goal-secret preserve-this-tail"
+    run = run_snapshot.model_copy(update={"goal": original_goal})
+    planner = ModelPlanner(
+        base_url="https://planner.example/v1",
+        api_key="server-key",
+        model="planner-model",
+        transport=httpx.MockTransport(handler),
+    )
+    await planner.propose(PlannerContext(run=run, facts={}, recent_events=[]))
+    public = json.loads(seen["messages"][1]["content"])
+    goal = public["run"]["goal"]
+    assert len(goal) > 500
+    assert goal.startswith("g" * 700)
+    assert goal.endswith(" token=[REDACTED] preserve-this-tail")
+    assert "goal-secret" not in goal
 
 
 @pytest.mark.asyncio

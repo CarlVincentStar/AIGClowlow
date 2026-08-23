@@ -23,7 +23,7 @@ _MAX_RESPONSE_BYTES = 65_536
 _MAX_DECISION_CHARS = 16_384
 _MAX_ID = 2_147_483_647
 _MAX_FACT_IDS = 5_000
-_MAX_PUBLIC_GOAL_CHARS = 500
+_MAX_PUBLIC_GOAL_CHARS = 1_000
 _MAX_BATCH_SIZE = 20
 _MAX_CANDIDATE_COUNT = 3
 _MAX_ATTEMPTS = 3
@@ -195,7 +195,7 @@ def _decision_schema(*, candidate_count: int, batch_size: int) -> dict[str, Any]
         "uniqueItems": True,
     }
     arguments = {
-        "oneOf": [
+        "anyOf": [
             _closed_object({}),
             _closed_object({"segment_ids": segment_ids}),
             _closed_object(
