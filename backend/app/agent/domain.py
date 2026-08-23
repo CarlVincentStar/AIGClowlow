@@ -28,6 +28,14 @@ PlannerAction = Literal["call_tool", "request_human", "finish"]
 ToolResultStatus = Literal["succeeded", "partial", "rejected", "failed"]
 
 
+def _normalize_utc_timestamp(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("timestamps must be timezone-aware")
+    return value.astimezone(timezone.utc)
+
+
 class RunBudget(BaseModel):
     max_steps: int = Field(default=40, ge=1, le=40)
     max_planner_calls: int = Field(default=20, ge=1, le=20)
@@ -122,6 +130,11 @@ class AgentEvent(BaseModel):
     idempotency_key: str | None = None
     redaction_status: Literal["clean", "redacted"] = "clean"
 
+    @field_validator("created_at")
+    @classmethod
+    def _normalize_created_at(cls, value: datetime) -> datetime:
+        return _normalize_utc_timestamp(value)
+
 
 class Checkpoint(BaseModel):
     checkpoint_id: str
@@ -156,3 +169,10 @@ class AgentRunSnapshot(BaseModel):
     heartbeat_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator(
+        "lease_expires_at", "heartbeat_at", "created_at", "updated_at"
+    )
+    @classmethod
+    def _normalize_timestamps(cls, value: datetime | None) -> datetime | None:
+        return _normalize_utc_timestamp(value)

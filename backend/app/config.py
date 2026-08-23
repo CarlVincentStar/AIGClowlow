@@ -56,6 +56,13 @@ class Settings(BaseSettings):
         repo_root = Path(__file__).resolve().parents[2]
         return value if value.is_absolute() else (repo_root / value).resolve()
 
+    @field_validator("agent_audit_retention_hours", mode="before")
+    @classmethod
+    def _empty_agent_retention_is_none(cls, value: int | str | None) -> int | str | None:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("rewrite_candidates_standard", "rewrite_candidates_strong", mode="before")
     @classmethod
     def _clamp_candidate_count(cls, value: int | str) -> int:

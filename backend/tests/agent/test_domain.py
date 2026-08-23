@@ -1,10 +1,16 @@
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from app.agent.domain import AgentEvent, PlannerDecision, RunBudget, RunConstraints
+from app.agent.domain import (
+    AgentEvent,
+    AgentRunSnapshot,
+    PlannerDecision,
+    RunBudget,
+    RunConstraints,
+)
 from app.config import Settings
 from app.models.rewrite import normalize_protected_terms
 
@@ -122,12 +128,89 @@ def test_run_timestamps_are_timezone_aware():
     assert event.model_dump(mode="json")["created_at"].endswith("Z")
 
 
-def test_agent_paths_resolve_from_repo_root():
-    settings = Settings(AGENT_DB_PATH="backend/data/test.sqlite3")
-    assert settings.agent_db_path == Path(__file__).resolve().parents[3] / "backend/data/test.sqlite3"
+def _snapshot(**overrides):
+    values = {
+        "run_id": "run-1",
+        "doc_id": "doc-1",
+        "goal": "Rewrite the document.",
+        "constraints": {"language": "en", "strength": "standard"},
+        "budget": {},
+        "planner": "deterministic",
+    }
+    values.update(overrides)
+    return AgentRunSnapshot(**values)
 
-    data_settings = Settings(AGENT_DATA_DIR="backend/data/test-artifacts")
-    assert data_settings.agent_data_dir == Path(__file__).resolve().parents[3] / "backend/data/test-artifacts"
+
+@pytest.mark.parametrize(
+    ("model", "field", "overrides"),
+    [
+        (
+            AgentEvent,
+            "created_at",
+            {
+                "run_id": "run-1",
+                "sequence": 1,
+                "step_id": "step-1",
+                "event_type": "run.created",
+                "summary": "Created.",
+            },
+        ),
+        (AgentRunSnapshot, "lease_expires_at", {}),
+        (AgentRunSnapshot, "heartbeat_at", {}),
+        (AgentRunSnapshot, "created_at", {}),
+        (AgentRunSnapshot, "updated_at", {}),
+    ],
+)
+def test_domain_timestamps_reject_naive_values(model, field, overrides):
+    with pytest.raises(ValidationError):
+        if model is AgentEvent:
+            model(**overrides, **{field: datetime(2030, 1, 1)})
+        else:
+            _snapshot(**{field: datetime(2030, 1, 1)})
+
+
+def test_event_offset_timestamp_is_normalized_to_utc():
+    event = AgentEvent(
+        run_id="run-1",
+        sequence=1,
+        step_id="step-1",
+        event_type="run.created",
+        summary="Created.",
+        created_at=datetime(
+            2030, 1, 1, 12, tzinfo=timezone(timedelta(hours=8))
+        ),
+    )
+    assert event.created_at == datetime(2030, 1, 1, 4, tzinfo=timezone.utc)
+    assert event.model_dump(mode="json")["created_at"].endswith("Z")
+
+
+def test_snapshot_offset_timestamps_are_normalized_to_utc():
+    offset_timestamp = datetime(2030, 1, 1, 12, tzinfo=timezone(timedelta(hours=8)))
+    snapshot = _snapshot(
+        lease_expires_at=offset_timestamp,
+        heartbeat_at=offset_timestamp,
+        created_at=offset_timestamp,
+        updated_at=offset_timestamp,
+    )
+    expected = datetime(2030, 1, 1, 4, tzinfo=timezone.utc)
+    for field in ("lease_expires_at", "heartbeat_at", "created_at", "updated_at"):
+        assert getattr(snapshot, field) == expected
+        assert getattr(snapshot, field).tzinfo == timezone.utc
+
+
+def test_agent_paths_resolve_from_repo_root_independent_of_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    repo_root = Path(__file__).resolve().parents[3]
+    defaults = Settings()
+    assert defaults.agent_db_path == repo_root / "backend/data/agent_runs.sqlite3"
+    assert defaults.agent_data_dir == repo_root / "backend/data/agent_artifacts"
+
+    overridden = Settings(
+        AGENT_DB_PATH="backend/data/test.sqlite3",
+        AGENT_DATA_DIR="backend/data/test-artifacts",
+    )
+    assert overridden.agent_db_path == repo_root / "backend/data/test.sqlite3"
+    assert overridden.agent_data_dir == repo_root / "backend/data/test-artifacts"
 
 
 @pytest.mark.parametrize(
@@ -158,4 +241,14 @@ def test_agent_settings_have_safe_defaults():
     assert settings.agent_planner_base_url == ""
     assert settings.agent_planner_api_key == ""
     assert settings.agent_planner_model == ""
+    assert settings.agent_max_steps == 40
+    assert settings.agent_max_planner_calls == 20
+    assert settings.agent_max_replans == 5
+    assert settings.agent_max_no_progress == 3
+    assert settings.agent_max_wall_seconds == 900
     assert settings.agent_audit_retention_hours is None
+
+
+def test_empty_audit_retention_from_env_example_parses_as_none():
+    assert Settings(AGENT_AUDIT_RETENTION_HOURS="").agent_audit_retention_hours is None
+    assert Settings(AGENT_AUDIT_RETENTION_HOURS="  ").agent_audit_retention_hours is None
