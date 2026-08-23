@@ -205,16 +205,16 @@ def test_plan_revision_uses_safe_fact_or_increments_once():
     assert state.plan_revision == 3
 
 
-def test_policy_rejection_only_counts_explicit_replan_facts():
+def test_policy_rejection_always_counts_exactly_one_replan():
     state = reduce_event(snapshot(), event("run.created", 1))
     state = reduce_event(state, event("policy.rejected", 2, payload={"reason": "No."}))
-    assert state.usage.replans == 0
+    assert state.usage.replans == 1
     state = reduce_event(state, event("policy.rejected", 3, payload={"replan": True}))
-    assert state.usage.replans == 1
+    assert state.usage.replans == 2
     state = reduce_event(state, event("policy.rejected", 4, payload={"replans": 999999999}))
-    assert state.usage.replans == 1
-    state = reduce_event(state, event("policy.rejected", 5, payload={"replan": 999999999}))
-    assert state.usage.replans == 1
+    assert state.usage.replans == 3
+    state = reduce_event(state, event("policy.rejected", 5, payload={"replan": False, "replans": -999999999}))
+    assert state.usage.replans == 4
 
 
 @pytest.mark.parametrize("event_type", ["tool.completed", "tool.failed"])

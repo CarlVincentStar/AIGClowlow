@@ -114,9 +114,7 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         result.status = "executing"
     elif event_type == "policy.rejected":
         result.status = "planning"
-        replan = _fact(payload, "replan")
-        if replan is True:
-            result.usage.replans += 1
+        result.usage.replans += 1
     elif event_type == "tool.started":
         result.status = "executing"
     elif event_type in {"tool.completed", "tool.failed"}:
