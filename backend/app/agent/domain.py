@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.rewrite import (
     ChangeDensity,
@@ -46,11 +46,11 @@ class RunBudget(BaseModel):
 
 
 class RunUsage(BaseModel):
-    steps: int = 0
-    planner_calls: int = 0
-    replans: int = 0
-    provider_calls: int = 0
-    consecutive_no_progress: int = 0
+    steps: int = Field(default=0, ge=0)
+    planner_calls: int = Field(default=0, ge=0)
+    replans: int = Field(default=0, ge=0)
+    provider_calls: int = Field(default=0, ge=0)
+    consecutive_no_progress: int = Field(default=0, ge=0)
     elapsed_seconds: float = Field(default=0, ge=0)
 
 
@@ -85,6 +85,8 @@ class RunConstraints(BaseModel):
 
 
 class PlannerDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     schema_version: Literal["1"] = "1"
     action: PlannerAction
     tool_name: str | None = None
@@ -98,6 +100,8 @@ class PlannerDecision(BaseModel):
             raise ValueError("call_tool requires tool_name")
         if self.action != "call_tool" and self.tool_name is not None:
             raise ValueError("control actions cannot include tool_name")
+        if self.action != "call_tool" and self.arguments:
+            raise ValueError("control actions cannot include arguments")
         return self
 
 
@@ -109,6 +113,8 @@ class ToolError(BaseModel):
 
 
 class ToolResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     schema_version: Literal["1"] = "1"
     status: ToolResultStatus
     facts: dict[str, Any] = Field(default_factory=dict)
@@ -116,8 +122,18 @@ class ToolResult(BaseModel):
     mutations: list[dict[str, Any]] = Field(default_factory=list)
     error: ToolError | None = None
 
+    @model_validator(mode="after")
+    def _outcome_error_shape(self):
+        if self.status in {"failed", "rejected"} and self.error is None:
+            raise ValueError(f"{self.status} tool results require error")
+        if self.status == "succeeded" and self.error is not None:
+            raise ValueError("succeeded tool results cannot include error")
+        return self
+
 
 class AgentEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     schema_version: Literal["1"] = "1"
     run_id: str
     sequence: int = Field(ge=1)
@@ -140,12 +156,26 @@ class Checkpoint(BaseModel):
     checkpoint_id: str
     kind: str
     reason: str
-    allowed_resolutions: list[str]
+    allowed_resolutions: list[str] = Field(min_length=1)
     details: dict[str, Any] = Field(default_factory=dict)
     resolved_as: str | None = None
 
+    @field_validator("allowed_resolutions")
+    @classmethod
+    def _dedupe_resolutions(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(value))
+
+    @model_validator(mode="after")
+    def _resolved_as_is_allowed(self):
+        if self.resolved_as is not None and self.resolved_as not in self.allowed_resolutions:
+            raise ValueError("resolved_as must be one of allowed_resolutions")
+        return self
+
 
 class AgentRunSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1"] = "1"
     run_id: str
     doc_id: str
     goal: str = Field(min_length=1, max_length=1000)
@@ -155,9 +185,9 @@ class AgentRunSnapshot(BaseModel):
     usage: RunUsage = Field(default_factory=RunUsage)
     planner: str
     planner_model: str | None = None
-    version: int = 0
-    last_sequence: int = 0
-    plan_revision: int = 0
+    version: int = Field(default=0, ge=0)
+    last_sequence: int = Field(default=0, ge=0)
+    plan_revision: int = Field(default=0, ge=0)
     current_step_id: str | None = None
     terminal_reason: str | None = None
     open_checkpoint: Checkpoint | None = None

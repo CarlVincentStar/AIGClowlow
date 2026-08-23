@@ -7,9 +7,13 @@ from pydantic import ValidationError
 from app.agent.domain import (
     AgentEvent,
     AgentRunSnapshot,
+    Checkpoint,
     PlannerDecision,
     RunBudget,
     RunConstraints,
+    RunUsage,
+    ToolError,
+    ToolResult,
 )
 from app.config import Settings
 from app.models.rewrite import normalize_protected_terms
@@ -45,6 +49,20 @@ def test_budget_rejects_values_below_server_floor():
         RunBudget(max_steps=0)
     with pytest.raises(ValidationError):
         RunBudget(max_wall_seconds=9)
+
+
+@pytest.mark.parametrize(
+    "field", ["steps", "planner_calls", "replans", "provider_calls", "consecutive_no_progress"]
+)
+def test_run_usage_rejects_negative_counters(field):
+    with pytest.raises(ValidationError):
+        RunUsage(**{field: -1})
+
+
+@pytest.mark.parametrize("field", ["version", "last_sequence", "plan_revision"])
+def test_snapshot_rejects_negative_revisions(field):
+    with pytest.raises(ValidationError):
+        _snapshot(**{field: -1})
 
 
 def test_constraints_require_authorized_scope_to_exclude_protected_ids():
@@ -113,6 +131,70 @@ def test_control_actions_cannot_include_tool_name():
             reason_summary="Done.",
             expected_observation="Terminal result.",
         )
+
+
+@pytest.mark.parametrize("action", ["request_human", "finish"])
+def test_non_tool_actions_require_empty_arguments(action):
+    base = {
+        "action": action,
+        "reason_summary": "Need a control decision.",
+        "expected_observation": "A control outcome.",
+    }
+    assert PlannerDecision(**base).arguments == {}
+    assert PlannerDecision(**base, arguments={}).arguments == {}
+    with pytest.raises(ValidationError):
+        PlannerDecision(**base, arguments={"unexpected": True})
+
+
+@pytest.mark.parametrize(
+    ("model", "payload"),
+    [
+        (
+            PlannerDecision,
+            {
+                "action": "finish",
+                "reason_summary": "Done.",
+                "expected_observation": "Terminal result.",
+                "typo_field": True,
+            },
+        ),
+        (
+            AgentEvent,
+            {
+                "run_id": "run-1",
+                "sequence": 1,
+                "step_id": "step-1",
+                "event_type": "run.created",
+                "summary": "Created.",
+                "typo_field": True,
+            },
+        ),
+        (
+            ToolResult,
+            {"status": "succeeded", "typo_field": True},
+        ),
+        (
+            AgentRunSnapshot,
+            {
+                "run_id": "run-1",
+                "doc_id": "doc-1",
+                "goal": "Rewrite the document.",
+                "constraints": {"language": "en", "strength": "standard"},
+                "budget": {},
+                "planner": "deterministic",
+                "typo_field": True,
+            },
+        ),
+    ],
+)
+def test_versioned_contracts_reject_unknown_fields(model, payload):
+    with pytest.raises(ValidationError):
+        model(**payload)
+
+
+def test_snapshot_rejects_unsupported_schema_version():
+    with pytest.raises(ValidationError):
+        _snapshot(schema_version="2")
 
 
 def test_run_timestamps_are_timezone_aware():
@@ -198,6 +280,56 @@ def test_snapshot_offset_timestamps_are_normalized_to_utc():
         assert getattr(snapshot, field).tzinfo == timezone.utc
 
 
+def test_checkpoint_resolutions_are_nonempty_deduplicated_and_authorized():
+    checkpoint = Checkpoint(
+        checkpoint_id="checkpoint-1",
+        kind="human_review",
+        reason="Review required.",
+        allowed_resolutions=["approve", "reject", "approve"],
+        resolved_as="reject",
+    )
+    assert checkpoint.allowed_resolutions == ["approve", "reject"]
+    assert checkpoint.resolved_as == "reject"
+
+    with pytest.raises(ValidationError):
+        Checkpoint(
+            checkpoint_id="checkpoint-empty",
+            kind="human_review",
+            reason="Review required.",
+            allowed_resolutions=[],
+        )
+    with pytest.raises(ValidationError):
+        Checkpoint(
+            checkpoint_id="checkpoint-invalid",
+            kind="human_review",
+            reason="Review required.",
+            allowed_resolutions=["approve"],
+            resolved_as="reject",
+        )
+
+
+@pytest.mark.parametrize("status", ["failed", "rejected"])
+def test_failed_tool_outcomes_require_error(status):
+    with pytest.raises(ValidationError):
+        ToolResult(status=status)
+
+
+def test_succeeded_tool_outcome_forbids_error():
+    with pytest.raises(ValidationError):
+        ToolResult(
+            status="succeeded",
+            error=ToolError(code="unexpected", message="No error expected."),
+        )
+
+
+def test_partial_tool_outcome_may_include_or_omit_error():
+    assert ToolResult(status="partial").error is None
+    assert ToolResult(
+        status="partial",
+        error=ToolError(code="partial", message="Some evidence unavailable."),
+    ).error is not None
+
+
 def test_agent_paths_resolve_from_repo_root_independent_of_cwd(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     repo_root = Path(__file__).resolve().parents[3]
@@ -250,5 +382,13 @@ def test_agent_settings_have_safe_defaults():
 
 
 def test_empty_audit_retention_from_env_example_parses_as_none():
-    assert Settings(AGENT_AUDIT_RETENTION_HOURS="").agent_audit_retention_hours is None
+    env_example = Path(__file__).resolve().parents[2] / ".env.example"
+    retention_entry = next(
+        line
+        for line in env_example.read_text().splitlines()
+        if line.startswith("AGENT_AUDIT_RETENTION_HOURS=")
+    )
+    retention_value = retention_entry.partition("=")[2]
+    assert retention_value == ""
+    assert Settings(AGENT_AUDIT_RETENTION_HOURS=retention_value).agent_audit_retention_hours is None
     assert Settings(AGENT_AUDIT_RETENTION_HOURS="  ").agent_audit_retention_hours is None
