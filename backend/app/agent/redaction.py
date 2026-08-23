@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from hashlib import sha256
 from math import isfinite
 from typing import Any, Literal
 
@@ -31,20 +32,6 @@ _SUFFIX_SENSITIVE = {
     "style_sample",
     "request_headers",
 }
-_PREFIX_SENSITIVE = {
-    "raw",
-    "segment_text",
-    "original_text",
-    "rewritten_text",
-    "style_sample",
-    "request_headers",
-    "authorization",
-    "cookie",
-    "api_key",
-    "secret",
-}
-
-
 def _sensitive_key(key: Any) -> bool:
     if not isinstance(key, str):
         return False
@@ -53,12 +40,40 @@ def _sensitive_key(key: Any) -> bool:
         return True
     if folded in {"token_count", "raw_count"}:
         return False
-    if any(folded.endswith("_" + suffix) for suffix in _SUFFIX_SENSITIVE):
-        return True
-    if any(folded.startswith(prefix + "_") for prefix in _PREFIX_SENSITIVE):
-        return True
-    # token_count and raw_count are operational metrics, not secret values.
+    segments = folded.split("_")
+    for sensitive in _SUFFIX_SENSITIVE:
+        pattern = sensitive.split("_")
+        width = len(pattern)
+        for index in range(len(segments) - width + 1):
+            if segments[index : index + width] != pattern:
+                continue
+            following = index + width
+            if sensitive in {"token", "raw"} and following < len(segments) and segments[following] == "count":
+                continue
+            return True
+    # token_count and raw_count (including prefixed variants) are metrics.
     return False
+
+
+def _safe_key(key: Any) -> tuple[str, bool]:
+    if not isinstance(key, str):
+        return f"<{type(key).__name__}>", True
+    if len(key) <= 500:
+        return key, False
+    digest = sha256(key.encode("utf-8")).hexdigest()[:16]
+    return f"{key[:483]}~{digest}", True
+
+
+def _unique_key(key: str, existing: Mapping[str, Any]) -> tuple[str, bool]:
+    if key not in existing:
+        return key, False
+    suffix = 2
+    while True:
+        marker = f"~{suffix}"
+        candidate = f"{key[: 500 - len(marker)]}{marker}"
+        if candidate not in existing:
+            return candidate, True
+        suffix += 1
 
 
 def _sanitize(value: Any, *, sensitive: bool = False) -> tuple[Any, bool]:
@@ -78,20 +93,9 @@ def _sanitize(value: Any, *, sensitive: bool = False) -> tuple[Any, bool]:
         result: dict[Any, Any] = {}
         redacted = False
         for key, item in value.items():
-            if isinstance(key, str):
-                output_key = key
-                key_changed = False
-            else:
-                output_key = f"<{type(key).__name__}>"
-                key_changed = True
-            if output_key in result:
-                base_key = output_key
-                suffix = 2
-                output_key = f"{base_key}#{suffix}"
-                while output_key in result:
-                    suffix += 1
-                    output_key = f"{base_key}#{suffix}"
-                key_changed = True
+            output_key, key_changed = _safe_key(key)
+            output_key, collided = _unique_key(output_key, result)
+            key_changed = key_changed or collided
             sanitized, changed = _sanitize(item, sensitive=_sensitive_key(key))
             result[output_key] = sanitized
             redacted = redacted or key_changed or changed

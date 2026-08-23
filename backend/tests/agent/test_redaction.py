@@ -32,6 +32,8 @@ def test_sensitive_variants_are_redacted_but_safe_near_misses_are_not():
         "raw_response": "d",
         "token_count": 12,
         "raw_count": 7,
+        "provider_token_count": 13,
+        "provider_raw_count": 8,
         "tokenizer": "safe",
         "secretary": "safe",
     }
@@ -43,6 +45,8 @@ def test_sensitive_variants_are_redacted_but_safe_near_misses_are_not():
     assert redacted["raw_response"] == "[REDACTED]"
     assert redacted["token_count"] == 12
     assert redacted["raw_count"] == 7
+    assert redacted["provider_token_count"] == 13
+    assert redacted["provider_raw_count"] == 8
     assert redacted["tokenizer"] == "safe"
     assert redacted["secretary"] == "safe"
 
@@ -117,5 +121,29 @@ def test_nonfinite_and_unsupported_values_are_safely_redacted_without_stringifyi
 def test_non_string_keys_are_safe_deterministic_and_marked_redacted():
     redacted, status = redact_event_payload({1: "one", "1": "string-one", 2: "two"})
     assert status == "redacted"
-    assert redacted == {"<int>": "one", "1": "string-one", "<int>#2": "two"}
+    assert redacted == {"<int>": "one", "1": "string-one", "<int>~2": "two"}
     json.dumps(redacted, allow_nan=False)
+
+
+def test_oversized_keys_are_hashed_capped_collision_safe_and_redacted():
+    long_prefix = "safe-prefix-" + "x" * 600
+    second_long_key = "safe-prefix-" + "x" * 599 + "y"
+    sensitive_long_key = "provider_api_key_" + "secret" * 120
+    payload = {
+        long_prefix: "first",
+        second_long_key: "second",
+        sensitive_long_key: "do-not-retain",
+    }
+    redacted, status = redact_event_payload(payload)
+    assert status == "redacted"
+    assert len(redacted) == 3
+    assert all(isinstance(key, str) and len(key) <= 500 for key in redacted)
+    assert len(set(redacted)) == 3
+    assert "do-not-retain" not in json.dumps(redacted)
+    assert "[REDACTED]" in redacted.values()
+    json.dumps(redacted, allow_nan=False)
+    assert long_prefix not in redacted
+    assert second_long_key not in redacted
+    assert sensitive_long_key not in redacted
+    assert payload[long_prefix] == "first"
+    assert payload[sensitive_long_key] == "do-not-retain"

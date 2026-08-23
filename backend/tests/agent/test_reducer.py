@@ -336,6 +336,95 @@ def test_nonfinal_checkpoint_resolution_returns_to_planning_and_clears_checkpoin
     assert state.open_checkpoint is None
 
 
+def test_end_manual_review_resolution_is_terminal_for_any_checkpoint_kind():
+    state = reduce_event(snapshot(), event("run.created", 1))
+    state = reduce_event(
+        state,
+        event(
+            "checkpoint.requested",
+            2,
+            payload={
+                "checkpoint_id": "cp-1",
+                "kind": "review",
+                "reason": "Needs manual review.",
+                "allowed_resolutions": ["end_run_for_manual_review"],
+            },
+        ),
+    )
+    state = reduce_event(
+        state,
+        event(
+            "checkpoint.resolved",
+            3,
+            payload={
+                "checkpoint_id": "cp-1",
+                "resolution": "end_run_for_manual_review",
+                "has_errors": True,
+            },
+            summary="Manual review ended run.",
+        ),
+    )
+    assert state.status == "completed_with_errors"
+    assert state.terminal_reason == "Manual review ended run."
+    assert state.open_checkpoint is None
+
+
+def test_end_manual_review_requires_boolean_has_errors():
+    state = reduce_event(snapshot(), event("run.created", 1))
+    state = reduce_event(
+        state,
+        event(
+            "checkpoint.requested",
+            2,
+            payload={
+                "checkpoint_id": "cp-1",
+                "kind": "review",
+                "reason": "Needs manual review.",
+                "allowed_resolutions": ["end_run_for_manual_review"],
+            },
+        ),
+    )
+    with pytest.raises(InvalidTransition):
+        reduce_event(
+            state,
+            event(
+                "checkpoint.resolved",
+                3,
+                payload={"checkpoint_id": "cp-1", "resolution": "end_run_for_manual_review"},
+            ),
+        )
+    assert state.open_checkpoint is not None
+
+
+def test_pause_resume_preserves_checkpoint_and_restores_human_wait_state():
+    state = reduce_event(snapshot(), event("run.created", 1))
+    state = reduce_event(
+        state,
+        event(
+            "checkpoint.requested",
+            2,
+            payload={
+                "checkpoint_id": "cp-1",
+                "kind": "review",
+                "reason": "Please review.",
+                "allowed_resolutions": ["keep_original"],
+            },
+        ),
+    )
+    state = reduce_event(state, event("run.pause_requested", 3))
+    state = reduce_event(state, event("run.paused", 4))
+    assert state.open_checkpoint is not None
+    state = reduce_event(state, event("run.resumed", 5))
+    assert state.status == "awaiting_human"
+    assert state.open_checkpoint is not None
+    state = reduce_event(
+        state,
+        event("checkpoint.resolved", 6, payload={"checkpoint_id": "cp-1", "resolution": "keep_original"}),
+    )
+    assert state.status == "planning"
+    assert state.open_checkpoint is None
+
+
 def test_pause_cancel_and_terminal_reason_facts_are_bounded_and_safe():
     state = reduce_event(snapshot(), event("run.created", 1))
     state = reduce_event(state, event("run.pause_requested", 2))

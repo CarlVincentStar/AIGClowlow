@@ -141,12 +141,12 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
             or resolution not in checkpoint.allowed_resolutions
         ):
             raise _invalid()
-        if checkpoint.kind == "final_review" and resolution == "enter_manual_review":
+        if resolution in {"enter_manual_review", "end_run_for_manual_review"}:
             has_errors = _fact(payload, "has_errors")
             if type(has_errors) is not bool:
                 raise _invalid()
             result.status = "completed_with_errors" if has_errors else "completed"
-            result.terminal_reason = event.summary
+            result.terminal_reason = _safe_reason(event)
         else:
             result.status = "planning"
         result.open_checkpoint = None
@@ -156,7 +156,7 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         result.status = "paused"
         result.pause_requested = False
     elif event_type == "run.resumed":
-        result.status = "planning"
+        result.status = "awaiting_human" if result.open_checkpoint is not None else "planning"
         result.pause_requested = False
     elif event_type == "run.cancel_requested":
         result.cancel_requested = True
