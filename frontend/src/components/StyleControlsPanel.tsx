@@ -3,7 +3,8 @@
 // 自定义样例只用于风格指纹蒸馏，后端绝不回显原文。
 
 import type { ChangeDensity, StyleProfile } from "../types";
-import { Textarea, cx } from "./ui";
+import { RadioCardGroup } from "./RadioCardGroup";
+import { Textarea } from "./ui";
 
 const STYLE_OPTIONS: { value: StyleProfile; title: string; desc: string }[] = [
   { value: "academic_natural", title: "自然学术", desc: "减少模板化连接词，正式克制" },
@@ -38,32 +39,29 @@ export function StyleControlsPanel({
 }) {
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        {STYLE_OPTIONS.map((opt) => (
-          <Tile
-            key={opt.value}
-            selected={styleProfile === opt.value}
-            title={opt.title}
-            desc={opt.desc}
-            onClick={() => onStyleProfileChange(opt.value)}
-          />
-        ))}
-      </div>
+      <RadioCardGroup
+        legend="表达风格"
+        value={styleProfile}
+        onChange={onStyleProfileChange}
+        className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+        options={STYLE_OPTIONS.map((opt) => ({
+          value: opt.value,
+          label: opt.title,
+          description: opt.desc,
+        }))}
+      />
 
-      <div>
-        <p className="mb-1.5 text-xs font-medium text-slate-500">改写密度</p>
-        <div className="grid grid-cols-3 gap-2">
-          {DENSITY_OPTIONS.map((opt) => (
-            <Tile
-              key={opt.value}
-              selected={changeDensity === opt.value}
-              title={opt.title}
-              desc={opt.desc}
-              onClick={() => onChangeDensityChange(opt.value)}
-            />
-          ))}
-        </div>
-      </div>
+      <RadioCardGroup
+        legend="改写密度"
+        value={changeDensity}
+        onChange={onChangeDensityChange}
+        className="grid grid-cols-3 gap-2"
+        options={DENSITY_OPTIONS.map((opt) => ({
+          value: opt.value,
+          label: opt.title,
+          description: opt.desc,
+        }))}
+      />
 
       {styleProfile === "custom" && (
         <div className="space-y-1.5">
@@ -80,33 +78,5 @@ export function StyleControlsPanel({
         </div>
       )}
     </div>
-  );
-}
-
-function Tile({
-  selected,
-  title,
-  desc,
-  onClick,
-}: {
-  selected: boolean;
-  title: string;
-  desc: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cx(
-        "rounded-lg border p-2.5 text-left transition",
-        selected
-          ? "border-brand-300 bg-brand-50 shadow-sm ring-2 ring-brand-100"
-          : "border-slate-200 bg-white hover:border-brand-200 hover:bg-brand-50/30",
-      )}
-    >
-      <div className="text-sm font-medium text-slate-800">{title}</div>
-      <div className="mt-0.5 text-xs leading-5 text-slate-500">{desc}</div>
-    </button>
   );
 }
