@@ -1,7 +1,19 @@
 # 验收清单（C-07）—— 前后端集成
 
 > 对应 PRD 第 6 章。✅ = 已实测通过；⚠️ = 已实现但存在已知限制；❌ = 仍缺失。
-> 当前轮为 **v1.8 真实模式验收（2026-08-09）**；后续各版本段落为历史记录，状态与测试数量一律以本节和 [release readout](../outputs/evaluation/v1.8-release-readout.md) 为准。
+> 当前轮为 **v1.9 agent runtime / cockpit（2026-08-24）**；其下 v1.8 真实模式验收仍是发布门结论。效果宣传门保持 **blocked**。
+
+## v1.9 Agent Runtime and Cockpit（2026-08-24）
+
+发布结论：编排可用，效果宣传仍 **❌ blocked**。`AGENT_RUNTIME_ENABLED` 默认关闭。确定性/Mock 烟测只证明上传 → agent run → 人工确认 → 删除可恢复，不证明改写质量或任何外部检测率。
+
+| 状态 | 验收面 | 本轮证据 |
+| --- | --- | --- |
+| ✅ | 后端全量 | `1033 passed`（含 agent API / SSE / recovery / smoke contract） |
+| ✅ | 前端全量 | 10 files / 15 tests；typecheck/build exit 0 |
+| ✅ | 驾驶舱 | 状态、预算、公开时间线、checkpoint 焦点与允许决议、完成后交接对比页 |
+| ⚠️ | 真实 HTTP agent 烟测 | 工具已落地 `backend/tools/agent_runtime_smoke.py`；需 `AGENT_RUNTIME_ENABLED=true` 的运行中后端 |
+| ❌ | 外部效果声明 | 仍为 v1.8 证据门：1/10 样本、0/3 检测器、0/5 盲审 |
 
 ## v1.8 真实模式验收（2026-08-09）
 
