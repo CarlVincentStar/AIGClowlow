@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 from math import isfinite
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import ValidationError
 
@@ -59,6 +59,7 @@ CHECKPOINT_RESOLUTIONS = frozenset(
 _LEASE_SECONDS = 30
 _RECENT_EVENT_LIMIT = 40
 _MAX_COMMAND_RETRIES = 5
+_AwaitedResult = TypeVar("_AwaitedResult")
 
 
 class RunnerError(RuntimeError):
@@ -75,6 +76,46 @@ class LeaseUnavailable(RunnerError):
 
 class DocumentUnavailable(RunnerError):
     """The run document cannot be recovered from bounded storage."""
+
+
+class _ArtifactPersistenceBoundary:
+    """Track an exact runner-owned artifact commit without exposing a receipt."""
+
+    def __init__(
+        self,
+        delegate: AgentArtifactStore,
+        *,
+        doc_id: str,
+        source_bytes: bytes | None,
+    ) -> None:
+        self._delegate = delegate
+        self._doc_id = doc_id
+        self._source_bytes = source_bytes
+        self._persisted_document: Document | None = None
+
+    def save(
+        self, document: Document, source_bytes: bytes | None = None
+    ) -> None:
+        if document.doc_id != self._doc_id:
+            raise ArtifactError("document identity is invalid")
+        # The tool cannot replace the frozen source package.  A successful
+        # return is the private proof used by the runner to avoid a second,
+        # failure-prone commit of the same mutation.
+        self._delegate.save(document, self._source_bytes)
+        self._persisted_document = document.model_copy(deep=True)
+
+    def proves(self, document: Document) -> bool:
+        return (
+            self._persisted_document is not None
+            and self._persisted_document == document
+        )
+
+    def verifies_recoverable(self, document: Document) -> bool:
+        try:
+            restored, source = self._delegate.load(self._doc_id)
+        except Exception:
+            return False
+        return restored == document and source == self._source_bytes
 
 
 def _utc_now() -> datetime:
@@ -266,12 +307,21 @@ class AgentRunner:
                 raise RunNotFound(run_id)
             if run.status in TERMINAL_STATUSES:
                 return run
+            command_event_type = event_type
+            command_summary = summary
+            command_payload = payload
+            if event_type == "checkpoint.resolved" and run.cancel_requested:
+                # Cancellation linearized before the checkpoint resolution,
+                # so the terminal cancellation boundary has priority.
+                command_event_type = "run.cancelled"
+                command_summary = "Run cancelled."
+                command_payload = {"reason": "cancel_requested"}
             event = self._event(
                 run,
                 step_id=f"{step_prefix}-{run.last_sequence + 1}",
-                event_type=event_type,
-                summary=summary,
-                payload=payload,
+                event_type=command_event_type,
+                summary=command_summary,
+                payload=command_payload,
             )
             try:
                 return self.repository.append_event(event, run.version)
@@ -326,6 +376,24 @@ class AgentRunner:
         if not isinstance(prompt, str) or not prompt:
             raise DocumentUnavailable("run controls are unavailable")
         return prompt
+
+    def _canonical_source_bytes(self, run: AgentRunSnapshot) -> bytes | None:
+        try:
+            artifact_document, artifact_source = self.artifact_store.load(
+                run.doc_id
+            )
+        except Exception as exc:
+            raise DocumentUnavailable("document artifact is unavailable") from exc
+        if artifact_document.doc_id != run.doc_id:
+            raise DocumentUnavailable("document identity is invalid")
+        # The retained artifact is authoritative when it has a source package;
+        # a source-less imported document may still acquire the upload package
+        # from the volatile store on its first bounded commit.
+        return (
+            artifact_source
+            if artifact_source is not None
+            else get_source_bytes(run.doc_id)
+        )
 
     def _observations(self, run_id: str) -> dict[str, dict[str, Any]]:
         observations: dict[str, dict[str, Any]] = {}
@@ -507,8 +575,8 @@ class AgentRunner:
         self,
         run_id: str,
         owner: str,
-        operation: Any,
-    ) -> ToolResult:
+        operation: Awaitable[_AwaitedResult],
+    ) -> _AwaitedResult:
         stop = asyncio.Event()
 
         async def monitor() -> None:
@@ -615,8 +683,14 @@ class AgentRunner:
             idempotency_key=key,
         )
         document = self._document_or_restore(run)
+        source_bytes = self._canonical_source_bytes(run)
         style_prompt = self._style_prompt(run)
         before_observations = self._observations(run.run_id)
+        artifact_boundary = _ArtifactPersistenceBoundary(
+            self.artifact_store,
+            doc_id=run.doc_id,
+            source_bytes=source_bytes,
+        )
         gate = DurableProviderCallGate(
             repository=self.repository,
             run_id=run.run_id,
@@ -628,7 +702,7 @@ class AgentRunner:
             run=run,
             document=document,
             provider=self.provider,
-            artifact_store=self.artifact_store,
+            artifact_store=artifact_boundary,
             segment_executor=self.segment_executor,
             rewrite_concurrency=self.rewrite_concurrency,
             candidate_count=run.constraints.candidate_count,
@@ -653,28 +727,36 @@ class AgentRunner:
                 self._restore_artifact_snapshot(run)
             raise
 
-        # The runner owns the event boundary: no tool outcome becomes durable
-        # until the exact recoverable document snapshot (including the source
-        # package when available) has been persisted.  Rewrite tools also save
-        # before returning so they can roll back in-memory mutations on failure;
-        # this second save establishes the common boundary for read-only and
-        # mutating tools alike.
-        try:
-            self.artifact_store.save(
-                document, get_source_bytes(run.doc_id)
-            )
-        except Exception:
-            result = ToolResult(
-                status="failed",
-                facts={},
-                mutations=[],
-                error={
-                    "code": "artifact_persistence_failed",
-                    "message": "document artifact could not be persisted",
-                    "retryable": False,
-                    "checkpoint_reason": "storage_failure",
-                },
-            )
+        # No tool outcome becomes durable until the exact document and frozen
+        # source package are recoverable.  Mutating tools already cross this
+        # boundary in order to preserve their direct-call rollback contract;
+        # their private proof avoids a dangerous second save.  Read-only tools
+        # establish the same boundary here.
+        if not artifact_boundary.proves(document):
+            try:
+                artifact_boundary.save(document)
+            except Exception:
+                if not artifact_boundary.verifies_recoverable(document):
+                    # Storage may have committed a different mutation before
+                    # losing its acknowledgement.  Without an exact recovery
+                    # proof, recording a tool outcome would be false.
+                    return self._fail_run(
+                        run,
+                        owner,
+                        code="artifact_persistence_failed",
+                        step_id=step_id,
+                    )
+                result = ToolResult(
+                    status="failed",
+                    facts={},
+                    mutations=[],
+                    error={
+                        "code": "artifact_persistence_failed",
+                        "message": "document artifact could not be persisted",
+                        "retryable": False,
+                        "checkpoint_reason": "storage_failure",
+                    },
+                )
 
         provider_calls = self.repository.count_provider_call_reservations(
             run.run_id, step_id=step_id, pending_only=True
@@ -683,6 +765,14 @@ class AgentRunner:
             "tool.completed"
             if result.status in {"succeeded", "partial"}
             else "tool.failed"
+        )
+        outcome_payload = self._result_payload(
+            decision.tool_name,
+            result,
+            progress=self._progress(
+                before_observations, decision.tool_name, result
+            ),
+            provider_calls=provider_calls,
         )
         try:
             current = self._append_tool_outcome_with_retry(
@@ -695,14 +785,7 @@ class AgentRunner:
                     if event_type == "tool.completed"
                     else "Tool failed."
                 ),
-                payload=self._result_payload(
-                    decision.tool_name,
-                    result,
-                    progress=self._progress(
-                        before_observations, decision.tool_name, result
-                    ),
-                    provider_calls=provider_calls,
-                ),
+                payload=outcome_payload,
                 evidence_refs=result.evidence_refs,
             )
         except (LeaseLost, RunNotFound):
@@ -723,33 +806,21 @@ class AgentRunner:
                 None,
             )
             if existing_outcome is None:
-                storage_failure = ToolResult(
-                    status="failed",
-                    facts={},
-                    mutations=[],
-                    error={
-                        "code": "repository_persistence_failed",
-                        "message": "tool outcome could not be persisted",
-                        "retryable": False,
-                        "checkpoint_reason": "storage_failure",
-                    },
-                )
-                provider_calls = self.repository.count_provider_call_reservations(
-                    run.run_id, step_id=step_id, pending_only=True
-                )
+                # Retry the exact already-proven outcome once storage is
+                # writable again.  Downgrading it to an empty tool.failed
+                # record would contradict the canonical artifact mutation.
                 current = self._append_tool_outcome_with_retry(
                     run.run_id,
                     owner,
                     step_id=step_id,
-                    event_type="tool.failed",
-                    summary="Tool failed.",
-                    payload=self._result_payload(
-                        decision.tool_name,
-                        storage_failure,
-                        progress=False,
-                        provider_calls=provider_calls,
+                    event_type=event_type,
+                    summary=(
+                        "Tool completed."
+                        if event_type == "tool.completed"
+                        else "Tool failed."
                     ),
-                    evidence_refs=(),
+                    payload=outcome_payload,
+                    evidence_refs=result.evidence_refs,
                 )
             else:
                 current = self.repository.get_run(run.run_id)
@@ -1107,7 +1178,11 @@ class AgentRunner:
         )
         planner_calls = 1
         try:
-            decision = await self._propose_validated(context)
+            decision = await self._execute_with_lease_heartbeat(
+                run.run_id,
+                owner,
+                self._propose_validated(context),
+            )
         except PlannerOutputError:
             if run.usage.planner_calls + 1 >= run.budget.max_planner_calls:
                 return self._request_checkpoint(
@@ -1128,7 +1203,11 @@ class AgentRunner:
                 validation_error="planner_output_invalid",
             )
             try:
-                decision = await self._propose_validated(repair_context)
+                decision = await self._execute_with_lease_heartbeat(
+                    run.run_id,
+                    owner,
+                    self._propose_validated(repair_context),
+                )
             except PlannerOutputError:
                 return self._request_checkpoint(
                     run,

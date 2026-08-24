@@ -174,6 +174,8 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
                 raise _invalid()
             result.status = "completed_with_errors" if has_errors else "completed"
             result.terminal_reason = _safe_reason(event)
+            result.pause_requested = False
+            result.cancel_requested = False
         else:
             result.status = "planning"
         result.open_checkpoint = None

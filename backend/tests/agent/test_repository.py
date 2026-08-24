@@ -14,6 +14,7 @@ from app.agent.repository import (
     DuplicateToolCall,
     InvalidEventTime,
     LeaseLost,
+    RepositoryError,
 )
 
 
@@ -144,6 +145,93 @@ def test_append_reduces_state_and_redacts_payload(tmp_path):
     with sqlite3.connect(tmp_path / "agent.sqlite3") as connection:
         raw = connection.execute("select event_json from agent_events").fetchone()[0]
         assert "super-secret-token" not in raw
+
+
+def test_event_database_removes_nested_and_textual_credentials(tmp_path):
+    repo = setup_repo(tmp_path)
+    secrets = {
+        "password-secret",
+        "nested-secret",
+        "auth-secret",
+        "header-secret",
+        "json-secret",
+        "json-token",
+        "json-password",
+        "json-secret-value",
+        "basic-secret",
+        "bearer-secret",
+        "separator-secret",
+    }
+    repo.append_event(
+        event(
+            payload={
+                "password": "password-secret",
+                "credentials": {"value": "nested-secret"},
+                "AuTh": {"value": "auth-secret"},
+                "Request-Headers": {"X-Key": "header-secret"},
+                "reason_summary": (
+                    '{"api_key":"json-secret","TOKEN":"json-token",'
+                    '"password":"json-password","secret":"json-secret-value"}'
+                ),
+                "expected_observation": (
+                    "Authorization: Basic basic-secret; "
+                    "AUTHORIZATION=Bearer bearer-secret"
+                ),
+                "case_separator": "Api-Key : separator-secret",
+                "ordinary_reason": "Preserve the bounded document structure.",
+                "token_count": 7,
+                "raw_count": 2,
+                "style_sample_configured": False,
+            }
+        ),
+        expected_version=0,
+    )
+
+    stored = repo.list_events("run-1")[0]
+    serialized = json.dumps(stored.model_dump(mode="json"), ensure_ascii=False)
+    assert stored.redaction_status == "redacted"
+    assert not any(secret in serialized for secret in secrets)
+    assert stored.payload["ordinary_reason"] == (
+        "Preserve the bounded document structure."
+    )
+    assert stored.payload["token_count"] == 7
+    assert stored.payload["raw_count"] == 2
+    assert stored.payload["style_sample_configured"] is False
+    with sqlite3.connect(tmp_path / "agent.sqlite3") as connection:
+        raw = connection.execute("select event_json from agent_events").fetchone()[0]
+    assert not any(secret in raw for secret in secrets)
+
+
+def test_public_repository_method_wraps_sqlite_failure_without_storage_details(
+    tmp_path, monkeypatch
+):
+    repo = setup_repo(tmp_path)
+
+    def fail_connect(*args, **kwargs):
+        raise sqlite3.OperationalError(
+            "unable to open /private/agent.sqlite3 while running SELECT secret"
+        )
+
+    monkeypatch.setattr(sqlite3, "connect", fail_connect)
+
+    with pytest.raises(RepositoryError) as caught:
+        repo.get_run("run-1")
+
+    assert str(caught.value) == "repository operation failed"
+    assert caught.value.__cause__ is None
+
+
+def test_public_repository_method_wraps_parent_directory_failure(tmp_path):
+    blocked_parent = tmp_path / "private-parent-detail"
+    blocked_parent.write_text("not a directory", encoding="utf-8")
+    repo = AgentRepository(blocked_parent / "agent.sqlite3")
+
+    with pytest.raises(RepositoryError) as caught:
+        repo.get_run("run-1")
+
+    assert str(caught.value) == "repository operation failed"
+    assert "private-parent-detail" not in str(caught.value)
+    assert caught.value.__cause__ is None
 
 
 def test_append_rejects_stale_version_without_writing(tmp_path):

@@ -9,10 +9,16 @@ from typing import Any, Literal
 
 _EXACT_SENSITIVE = {
     "authorization",
+    "auth",
     "cookie",
     "api_key",
     "token",
     "secret",
+    "password",
+    "credential",
+    "credentials",
+    "header",
+    "headers",
     "raw",
     "segment_text",
     "original_text",
@@ -22,10 +28,16 @@ _EXACT_SENSITIVE = {
 }
 _SUFFIX_SENSITIVE = {
     "authorization",
+    "auth",
     "cookie",
     "api_key",
     "token",
     "secret",
+    "password",
+    "credential",
+    "credentials",
+    "header",
+    "headers",
     "raw",
     "segment_text",
     "original_text",
@@ -33,29 +45,43 @@ _SUFFIX_SENSITIVE = {
     "style_sample",
     "request_headers",
 }
-_AUTHORIZATION_BEARER = re.compile(
-    r"(?i)\bauthorization\s*[:=]\s*bearer\s+[^\s,;]+"
+_KEY_SEPARATOR = re.compile(r"[^a-z0-9]+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_TEXT_CREDENTIAL_KEY = (
+    r"(?:api[\s_.-]*key|authorization|auth|token|secret|password|credentials?)"
+)
+_TEXT_CREDENTIAL_VALUE = (
+    r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|'
+    r"(?:basic|bearer)\s+[^\s,;}\]]+|[^\s,;}\]]+)"
+)
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    rf"(?i)(?P<prefix>(?:\"{_TEXT_CREDENTIAL_KEY}\"|"
+    rf"'{_TEXT_CREDENTIAL_KEY}'|{_TEXT_CREDENTIAL_KEY})\s*[:=]\s*)"
+    rf"{_TEXT_CREDENTIAL_VALUE}"
 )
 _BEARER = re.compile(r"(?i)\bbearer\s+[^\s,;]+")
-_CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?i)\b(api[_-]?key|authorization|token|secret|password)\s*[:=]\s*[^\s,;]+"
-)
 
 
 def _redact_credential_text(value: str) -> tuple[str, bool]:
-    result = _AUTHORIZATION_BEARER.sub("authorization=[REDACTED]", value)
-    result = _BEARER.sub("Bearer [REDACTED]", result)
     result = _CREDENTIAL_ASSIGNMENT.sub(
-        lambda match: f"{match.group(1)}=[REDACTED]", result
+        lambda match: f"{match.group('prefix')}[REDACTED]", value
     )
+    result = _BEARER.sub("Bearer [REDACTED]", result)
     return result, result != value
 
 
 def _sensitive_key(key: Any) -> bool:
     if not isinstance(key, str):
         return False
-    folded = key.casefold()
+    separated = _CAMEL_BOUNDARY.sub("_", key)
+    folded = _KEY_SEPARATOR.sub("_", separated.casefold()).strip("_")
     if folded in _EXACT_SENSITIVE:
+        return True
+    # Mixed-case spellings such as ``AuTh`` can create an artificial camel
+    # boundary (``au_th``).  Compare the compact exact form as well so casing
+    # cannot be used to bypass a sensitive container key.
+    compact = folded.replace("_", "")
+    if compact in {item.replace("_", "") for item in _EXACT_SENSITIVE}:
         return True
     segments = folded.split("_")
     for sensitive in _SUFFIX_SENSITIVE:

@@ -100,15 +100,24 @@ class AgentRepository:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=5)
-        connection.row_factory = sqlite3.Row
+        connection: sqlite3.Connection | None = None
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(self.path, timeout=5)
+            connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA journal_mode=WAL")
             yield connection
+        except (sqlite3.Error, OSError):
+            # Repository callers receive a stable classification only.  Raw
+            # SQLite messages can contain paths, SQL fragments, or values.
+            raise RepositoryError("repository operation failed") from None
         finally:
-            connection.close()
+            if connection is not None:
+                try:
+                    connection.close()
+                except (sqlite3.Error, OSError):
+                    raise RepositoryError("repository operation failed") from None
 
     def initialize(self) -> None:
         with self._connection() as connection:

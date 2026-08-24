@@ -142,8 +142,31 @@ class SecretSummaryPlanner:
     async def propose(self, context: PlannerContext) -> PlannerDecision:
         return PlannerDecision(
             action="finish",
-            reason_summary="Authorization: Bearer super-secret-planner-token",
-            expected_observation="api_key=another-secret-value",
+            reason_summary='{"api_key":"json-secret-planner-token"}',
+            expected_observation="Authorization: Basic basic-secret-planner-token",
+        )
+
+
+class RewriteThenFinishPlanner:
+    name = "rewrite-then-finish"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def propose(self, context: PlannerContext) -> PlannerDecision:
+        self.calls += 1
+        if self.calls == 1:
+            return PlannerDecision(
+                action="call_tool",
+                tool_name="rewrite.generate_candidates",
+                arguments={"segment_ids": [1], "candidate_count": 1},
+                reason_summary="Rewrite the frozen segment.",
+                expected_observation="One bounded mutation.",
+            )
+        return PlannerDecision(
+            action="finish",
+            reason_summary="Bounded rewriting is complete.",
+            expected_observation="A final review checkpoint.",
         )
 
 
@@ -155,6 +178,43 @@ class FailingSaveArtifactStore:
         raise ArtifactError("private storage detail")
 
     def load(self, doc_id: str) -> tuple[Document, bytes | None]:
+        return self.delegate.load(doc_id)
+
+    def load_run_controls(self, doc_id: str, run_id: str) -> dict[str, str]:
+        return self.delegate.load_run_controls(doc_id, run_id)
+
+
+class FailSecondSaveArtifactStore:
+    def __init__(self, delegate: AgentArtifactStore) -> None:
+        self.delegate = delegate
+        self.save_calls = 0
+
+    def save(self, document: Document, source_bytes: bytes | None = None) -> None:
+        self.save_calls += 1
+        if self.save_calls == 2:
+            raise ArtifactError("second save must not be required")
+        self.delegate.save(document, source_bytes)
+
+    def load(self, doc_id: str) -> tuple[Document, bytes | None]:
+        return self.delegate.load(doc_id)
+
+    def load_run_controls(self, doc_id: str, run_id: str) -> dict[str, str]:
+        return self.delegate.load_run_controls(doc_id, run_id)
+
+
+class PersistThenBecomeUnreadableArtifactStore:
+    def __init__(self, delegate: AgentArtifactStore) -> None:
+        self.delegate = delegate
+        self.save_calls = 0
+
+    def save(self, document: Document, source_bytes: bytes | None = None) -> None:
+        self.save_calls += 1
+        self.delegate.save(document, source_bytes)
+        raise ArtifactError("commit acknowledgement was lost")
+
+    def load(self, doc_id: str) -> tuple[Document, bytes | None]:
+        if self.save_calls:
+            raise ArtifactError("canonical snapshot cannot be verified")
         return self.delegate.load(doc_id)
 
     def load_run_controls(self, doc_id: str, run_id: str) -> dict[str, str]:
@@ -726,6 +786,115 @@ async def test_periodic_heartbeat_prevents_takeover_during_long_provider_call(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repair_call", [False, True])
+async def test_periodic_heartbeat_prevents_takeover_during_long_planner_call(
+    tmp_path: Path, repair_call: bool
+):
+    now_box = [datetime.now(UTC)]
+    repo = AgentRepository(tmp_path / "planner-lease.sqlite3", clock=lambda: now_box[0])
+    repo.initialize()
+    artifacts = AgentArtifactStore(tmp_path / "planner-lease-artifacts")
+    provider = RecordingProvider()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingPlanner:
+        name = "blocking-repair-planner" if repair_call else "blocking-planner"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def propose(self, context: PlannerContext) -> PlannerDecision:
+            self.calls += 1
+            if repair_call and self.calls == 1:
+                raise PlannerOutputError("invalid structured output")
+            entered.set()
+            await release.wait()
+            return PlannerDecision(
+                action="finish",
+                reason_summary="Bounded planning is complete.",
+                expected_observation="A final review checkpoint.",
+            )
+
+    planner = BlockingPlanner()
+    runner = AgentRunner(
+        repository=repo,
+        artifact_store=artifacts,
+        planner=planner,
+        policy=AgentPolicy(),
+        registry=build_tool_registry(),
+        provider=provider,
+        segment_executor=passing_executor,
+        rewrite_concurrency=1,
+        clock=lambda: now_box[0],
+        lease_heartbeat_interval_seconds=0.01,
+    )
+    fixture = AgentFixture(repo, artifacts, provider, runner, tmp_path)
+    run_id = fixture.create_run(planner=planner.name)
+    task = asyncio.create_task(runner.advance_once(run_id))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+
+    anchor = repo.get_run(run_id).created_at
+    for seconds in (10, 20, 31):
+        now_box[0] = anchor + timedelta(seconds=seconds)
+        await asyncio.sleep(0.025)
+    takeover = repo.acquire_lease(run_id, "planner-takeover", now_box[0], 30)
+    release.set()
+    outcome = await asyncio.gather(task, return_exceptions=True)
+
+    assert takeover is False
+    assert not isinstance(outcome[0], BaseException)
+    blocked = repo.get_run(run_id)
+    assert blocked is not None and blocked.open_checkpoint is not None
+    assert blocked.open_checkpoint.kind == "final_review"
+    assert blocked.usage.planner_calls == (2 if repair_call else 1)
+
+
+@pytest.mark.asyncio
+async def test_lost_planner_lease_cancels_and_awaits_planner(
+    agent_fixture: AgentFixture, monkeypatch: pytest.MonkeyPatch
+):
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class BlockingPlanner:
+        name = "lease-lost-planner"
+
+        async def propose(self, context: PlannerContext) -> PlannerDecision:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+            raise AssertionError("unreachable")
+
+    agent_fixture.runner.planner = BlockingPlanner()
+    agent_fixture.runner._lease_heartbeat_interval = 0.01
+    run_id = agent_fixture.create_run(planner="lease-lost-planner")
+    original_heartbeat = agent_fixture.repo.heartbeat
+
+    def lose_after_planner_enters(*args: Any, **kwargs: Any) -> bool:
+        if entered.is_set():
+            return False
+        return original_heartbeat(*args, **kwargs)
+
+    monkeypatch.setattr(agent_fixture.repo, "heartbeat", lose_after_planner_enters)
+
+    with pytest.raises(Exception) as caught:
+        await asyncio.wait_for(agent_fixture.runner.advance_once(run_id), timeout=1)
+
+    assert type(caught.value).__name__ == "LeaseLost"
+    await asyncio.wait_for(cancelled.wait(), timeout=1)
+    run = agent_fixture.repo.get_run(run_id)
+    assert run is not None
+    assert run.usage.planner_calls == 0
+    assert not any(
+        event.event_type == "plan.proposed"
+        for event in agent_fixture.repo.list_events(run_id)
+    )
+
+
+@pytest.mark.asyncio
 async def test_control_race_reloads_before_tool_outcome_and_commits_reservation(
     agent_fixture: AgentFixture, monkeypatch: pytest.MonkeyPatch
 ):
@@ -953,6 +1122,76 @@ async def test_artifact_persistence_failure_is_fatal(agent_fixture: AgentFixture
 
 
 @pytest.mark.asyncio
+async def test_runner_accepts_tool_owned_artifact_proof_without_second_save(
+    agent_fixture: AgentFixture,
+):
+    run_id = agent_fixture.create_run()
+    agent_fixture.runner.planner = RewriteThenFinishPlanner()
+    store = FailSecondSaveArtifactStore(agent_fixture.artifacts)
+    agent_fixture.runner.artifact_store = store
+
+    blocked = await agent_fixture.runner.run_until_blocked(run_id)
+
+    assert blocked.status == "awaiting_human"
+    assert blocked.open_checkpoint is not None
+    assert blocked.open_checkpoint.kind == "final_review"
+    assert store.save_calls == 1
+    stored, source = agent_fixture.artifacts.load("doc-1")
+    assert stored.segments[0].status == "done"
+    assert stored.segments[0].rewritten
+    assert source == b"PK\x03\x04private-source-bytes"
+    assert any(
+        event.event_type == "tool.completed"
+        for event in agent_fixture.repo.list_events(run_id)
+    )
+
+
+@pytest.mark.asyncio
+async def test_runner_freezes_source_package_from_canonical_artifact(
+    agent_fixture: AgentFixture,
+):
+    run_id = agent_fixture.create_run()
+    agent_fixture.runner.planner = RewriteThenFinishPlanner()
+    document = get_document("doc-1")
+    assert document is not None
+    save_document(document, b"tampered-volatile-source")
+
+    blocked = await agent_fixture.runner.run_until_blocked(run_id)
+
+    assert blocked.status == "awaiting_human"
+    stored, source = agent_fixture.artifacts.load("doc-1")
+    assert stored.segments[0].status == "done"
+    assert source == b"PK\x03\x04private-source-bytes"
+
+
+@pytest.mark.asyncio
+async def test_unverifiable_artifact_failure_does_not_record_false_tool_outcome(
+    agent_fixture: AgentFixture,
+):
+    run_id = agent_fixture.create_run()
+    agent_fixture.runner.planner = RewriteThenFinishPlanner()
+    store = PersistThenBecomeUnreadableArtifactStore(agent_fixture.artifacts)
+    agent_fixture.runner.artifact_store = store
+
+    failed = await agent_fixture.runner.run_until_blocked(run_id)
+
+    assert failed.status == "failed"
+    assert failed.terminal_reason == "artifact_persistence_failed"
+    events = agent_fixture.repo.list_events(run_id)
+    assert not any(
+        event.event_type in {"tool.completed", "tool.failed"} for event in events
+    )
+    assert events[-1].event_type == "run.failed"
+    # The durable reservation remains explicit because no exact outcome could
+    # safely finalize it; recovery can audit the attempted provider call.
+    assert failed.usage.provider_calls == 0
+    assert agent_fixture.repo.count_provider_call_reservations(run_id) == 1
+    assert agent_fixture.repo.count_provider_call_reservations(
+        run_id, pending_only=True
+    ) == 1
+
+
+@pytest.mark.asyncio
 async def test_read_tool_artifact_persistence_failure_is_fatal(
     agent_fixture: AgentFixture,
 ):
@@ -1021,6 +1260,16 @@ async def test_one_time_repository_failure_appends_stable_run_failed(
         assert agent_fixture.repo.count_provider_call_reservations(
             run_id, pending_only=True
         ) == 0
+        outcome = next(
+            event
+            for event in agent_fixture.repo.list_events(run_id)
+            if event.event_type in {"tool.completed", "tool.failed"}
+            and event.payload.get("provider_calls") == 1
+        )
+        assert outcome.event_type == "tool.completed"
+        assert outcome.payload["mutations"] == [
+            {"entity": "segment", "id": 1, "status": "done"}
+        ]
     raw = str(
         [event.model_dump(mode="json") for event in agent_fixture.repo.list_events(run_id)]
     )
@@ -1197,6 +1446,56 @@ async def test_terminal_cancel_clears_checkpoint_and_control_flags(
 
 
 @pytest.mark.asyncio
+async def test_cancel_wins_race_with_final_checkpoint_resolution(
+    agent_fixture: AgentFixture, monkeypatch: pytest.MonkeyPatch
+):
+    run_id = agent_fixture.create_run()
+    awaiting = await agent_fixture.runner.run_until_blocked(run_id)
+    assert awaiting.open_checkpoint is not None
+    original = agent_fixture.runner._resolution_facts
+
+    def resolve_after_cancel(run: AgentRunSnapshot, resolution: str):
+        agent_fixture.runner.request_cancel(run_id)
+        return original(run, resolution)
+
+    monkeypatch.setattr(
+        agent_fixture.runner, "_resolution_facts", resolve_after_cancel
+    )
+
+    terminal = agent_fixture.runner.resolve_checkpoint(
+        run_id, awaiting.open_checkpoint.checkpoint_id, "enter_manual_review"
+    )
+
+    assert terminal.status == "cancelled"
+    assert terminal.open_checkpoint is None
+    assert terminal.cancel_requested is False
+    assert terminal.pause_requested is False
+    assert [
+        event.event_type for event in agent_fixture.repo.list_events(run_id)
+    ][-2:] == ["run.cancel_requested", "run.cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_checkpoint_resolution_clears_pending_pause_flag(
+    agent_fixture: AgentFixture,
+):
+    run_id = agent_fixture.create_run()
+    awaiting = await agent_fixture.runner.run_until_blocked(run_id)
+    assert awaiting.open_checkpoint is not None
+    paused_requested = agent_fixture.runner.request_pause(run_id)
+    assert paused_requested.pause_requested is True
+
+    terminal = agent_fixture.runner.resolve_checkpoint(
+        run_id, awaiting.open_checkpoint.checkpoint_id, "enter_manual_review"
+    )
+
+    assert terminal.status == "completed"
+    assert terminal.open_checkpoint is None
+    assert terminal.cancel_requested is False
+    assert terminal.pause_requested is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "resolution", ["keep_original", "continue_without_failed_segments"]
 )
@@ -1330,5 +1629,6 @@ async def test_plan_event_redacts_credential_shaped_summary_values(
     raw = str(
         [event.model_dump(mode="json") for event in agent_fixture.repo.list_events(run_id)]
     )
-    assert "super-secret-planner-token" not in raw
-    assert "another-secret-value" not in raw
+    assert "json-secret-planner-token" not in raw
+    assert "basic-secret-planner-token" not in raw
+    assert "[REDACTED]" in raw
