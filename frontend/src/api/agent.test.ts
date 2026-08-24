@@ -43,4 +43,24 @@ describe("agent event transport", () => {
     await vi.waitFor(() => expect(getEvents).toHaveBeenCalledWith("run-1", 2));
     unsubscribe();
   });
+
+  it("keeps cursor polling even when EventSource connects", async () => {
+    const getEvents = vi.fn().mockResolvedValue({ events: [], next_cursor: 2 });
+    const source = {
+      onmessage: null,
+      onerror: null,
+      addEventListener() {},
+      close() {},
+    };
+    const unsubscribe = subscribeToAgentRun({
+      runId: "run-1",
+      after: 2,
+      getEvents,
+      onEvent: vi.fn(),
+      eventSourceFactory: () => source as unknown as EventSource,
+      pollIntervalMs: 1,
+    });
+    await vi.waitFor(() => expect(getEvents).toHaveBeenCalledWith("run-1", 2));
+    unsubscribe();
+  });
 });

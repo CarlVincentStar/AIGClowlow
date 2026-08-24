@@ -63,13 +63,7 @@ export function subscribeToAgentRun(options: SubscribeToAgentRunOptions): () => 
     }, delayMs);
   };
 
-  const startPoll = () => {
-    if (source) {
-      source.close();
-      source = null;
-    }
-    void poll();
-  };
+  void poll();
 
   try {
     const factory = options.eventSourceFactory ?? ((url: string) => new EventSource(url));
@@ -83,8 +77,6 @@ export function subscribeToAgentRun(options: SubscribeToAgentRunOptions): () => 
         // Ignore malformed frames; the cursor poll will catch up.
       }
     };
-    source.onmessage = onMessage;
-    source.addEventListener("message", onMessage);
     [
       "run.created",
       "plan.proposed",
@@ -104,9 +96,12 @@ export function subscribeToAgentRun(options: SubscribeToAgentRunOptions): () => 
       "run.completed_with_errors",
       "run.failed",
     ].forEach((type) => source?.addEventListener(type, onMessage));
-    source.onerror = () => startPoll();
+    source.onerror = () => {
+      source?.close();
+      source = null;
+    };
   } catch {
-    startPoll();
+    // Polling is already the source of truth.
   }
 
   return () => {
