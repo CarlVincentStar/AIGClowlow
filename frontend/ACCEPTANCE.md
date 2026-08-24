@@ -9,7 +9,7 @@
 
 | 状态 | 验收面 | 本轮真实证据 |
 | --- | --- | --- |
-| ✅ | 后端全量 | `434 passed, 5 warnings in 7.44s`；warning 均来自 PyMuPDF/SWIG 依赖弃用。命令显式使用 `-c backend/pytest.ini`；遗漏该配置的根目录运行会额外出现 pytest-asyncio loop-scope 配置提示，不计入本轮结果。 |
+| ✅ | 后端全量 | `434 passed`；warning 来自 PyMuPDF/SWIG 依赖弃用。命令显式使用 `-c backend/pytest.ini`。2026-08-24 起 `pythonpath` 同时包含 `.` 与 `backend`，仓库根与 `cd backend` 两种调用都能收集 `test_rewrite_smoke.py`。 |
 | ✅ | 前端全量 | 7 files / 10 tests；typecheck/build exit 0；Vite 40 modules、JS 244.89 kB（gzip 78.80 kB）。 |
 | ✅ | 依赖审计 | `npm audit --include=dev --audit-level=moderate`：0 vulnerabilities；PostCSS 8.5.26、Vitest 4.1.10、NanoID 3.3.18。 |
 | ⚠️ | 主夹具真实旅程 | `light_field_control_ai_generated_v1.docx` 在 1280×720 完成上传、诊断、Mock 改写、92 接受/1 拒绝、DOCX/TXT/ZIP 导出和删除；390×844 完成到结果页、0 接受/0 拒绝状态的导出和删除，未重复逐段决策。诚信弹窗完成键盘验收，其余配置/结果操作主要为指针操作。 |

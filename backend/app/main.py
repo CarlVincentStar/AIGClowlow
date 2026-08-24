@@ -38,7 +38,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Paper Language Optimization Backend",
     description="Backend API for academic language polishing and expression optimization.",
-    version="0.1.0",
+    version="1.8.0",
     lifespan=lifespan,
 )
 
