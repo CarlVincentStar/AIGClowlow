@@ -15,7 +15,7 @@ import warnings
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from app.models.document import Document
 from app.services.style_controls import DENSITY_GUIDANCE, STYLE_GUIDANCE
@@ -385,7 +385,15 @@ class AgentArtifactStore:
             raise
 
     @classmethod
-    def _replace_generation(cls, directory: Path, directory_fd: int, staged: dict[str, str], remove: set[str] | None = None) -> None:
+    def _replace_generation(
+        cls,
+        directory: Path,
+        directory_fd: int,
+        staged: dict[str, str],
+        remove: set[str] | None = None,
+        *,
+        commit_guard: Callable[[], None] | None = None,
+    ) -> None:
         backups: dict[str, str | None] = {}
         replaced: list[str] = []
         remove = remove or set()
@@ -398,23 +406,36 @@ class AgentArtifactStore:
                     if not stat.S_ISREG(info.st_mode):
                         raise UnsafeArtifactPath(f"artifact file is not regular: {name}")
                     backup = f".artifact-backup-{uuid.uuid4().hex}.tmp"
+                    if commit_guard is not None:
+                        commit_guard()
                     os.rename(name, backup, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
                 backups[name] = backup
             for name, temp_name in staged.items():
+                if commit_guard is not None:
+                    commit_guard()
                 os.replace(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
                 replaced.append(name)
             for name in remove:
+                if commit_guard is not None:
+                    commit_guard()
                 cls._unlink_at(directory_fd, name)
             cls._fsync_fd(directory_fd)
         except BaseException:
-            for name in reversed(replaced):
-                cls._unlink_at(directory_fd, name)
-            for name, backup in backups.items():
-                if backup is not None:
-                    try:
-                        os.rename(backup, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-                    except FileNotFoundError:
-                        pass
+            rollback_allowed = True
+            if commit_guard is not None:
+                try:
+                    commit_guard()
+                except BaseException:
+                    rollback_allowed = False
+            if rollback_allowed:
+                for name in reversed(replaced):
+                    cls._unlink_at(directory_fd, name)
+                for name, backup in backups.items():
+                    if backup is not None:
+                        try:
+                            os.rename(backup, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                        except FileNotFoundError:
+                            pass
             raise
         finally:
             for temp_name in staged.values():
@@ -482,7 +503,14 @@ class AgentArtifactStore:
         finally:
             os.close(generations_fd)
 
-    def _write_compatibility_mirrors(self, document_fd: int, document: Document, source: bytes | None) -> None:
+    def _write_compatibility_mirrors(
+        self,
+        document_fd: int,
+        document: Document,
+        source: bytes | None,
+        *,
+        commit_guard: Callable[[], None] | None = None,
+    ) -> None:
         staged: dict[str, str] = {}
         try:
             with self._current_generation(document_fd, document.doc_id) as (_, generation_fd):
@@ -490,12 +518,34 @@ class AgentArtifactStore:
                 staged["metadata.json"] = self._stage_file(document_fd, self._read_bytes(generation_fd, "metadata.json", missing_message="canonical metadata is missing"))
             if source is not None:
                 staged["source.docx"] = self._stage_file(document_fd, source)
-            self._replace_generation(self.root / document.doc_id, document_fd, staged, remove=set() if source is not None else {"source.docx"})
+            self._replace_generation(
+                self.root / document.doc_id,
+                document_fd,
+                staged,
+                remove=set() if source is not None else {"source.docx"},
+                commit_guard=commit_guard,
+            )
         except BaseException:
             self._cleanup_staged(document_fd, staged)
             raise
 
-    def _restore_manifest(self, document_fd: int, previous_manifest: bytes | None) -> None:
+    def _restore_manifest(
+        self,
+        document_fd: int,
+        previous_manifest: bytes | None,
+        *,
+        expected_generation: str,
+        commit_guard: Callable[[], None] | None = None,
+    ) -> None:
+        selected = self._read_json(
+            document_fd,
+            "current.json",
+            missing_message="current manifest is missing",
+        )
+        if selected.get("generation") != expected_generation:
+            raise ArtifactError("artifact generation changed before rollback")
+        if commit_guard is not None:
+            commit_guard()
         if previous_manifest is None:
             try:
                 os.unlink("current.json", dir_fd=document_fd)
@@ -532,7 +582,15 @@ class AgentArtifactStore:
         finally:
             os.close(generations_fd)
 
-    def _save_generation(self, document_fd: int, directory: Path, document: Document, source: bytes | None) -> None:
+    def _save_generation(
+        self,
+        document_fd: int,
+        directory: Path,
+        document: Document,
+        source: bytes | None,
+        *,
+        commit_guard: Callable[[], None] | None = None,
+    ) -> None:
         generations_fd = self._open_child_directory(document_fd, "generations", create=True)
         assert generations_fd is not None
         temp_name = f".generation-{uuid.uuid4().hex}.tmp"
@@ -561,14 +619,20 @@ class AgentArtifactStore:
             staged["metadata.json"] = self._stage_file(temp_fd, self._json_bytes(metadata))
             self._fsync_fd(temp_fd)
             for name, temp_file in staged.items():
+                if commit_guard is not None:
+                    commit_guard()
                 os.replace(temp_file, name, src_dir_fd=temp_fd, dst_dir_fd=temp_fd)
             self._fsync_fd(temp_fd)
             os.close(temp_fd)
             temp_fd = None
+            if commit_guard is not None:
+                commit_guard()
             os.rename(temp_name, generation_name, src_dir_fd=generations_fd, dst_dir_fd=generations_fd)
             published = True
             self._fsync_fd(generations_fd)
             manifest_staged["current.json"] = self._stage_file(document_fd, self._json_bytes({"doc_id": document.doc_id, "generation": generation_name}))
+            if commit_guard is not None:
+                commit_guard()
             os.replace(manifest_staged["current.json"], "current.json", src_dir_fd=document_fd, dst_dir_fd=document_fd)
             manifest_published = True
             self._fsync_fd(document_fd)
@@ -606,10 +670,20 @@ class AgentArtifactStore:
             os.close(generations_fd)
             raise
         try:
-            self._write_compatibility_mirrors(document_fd, document, source)
+            self._write_compatibility_mirrors(
+                document_fd,
+                document,
+                source,
+                commit_guard=commit_guard,
+            )
         except BaseException:
             try:
-                self._restore_manifest(document_fd, previous_manifest)
+                self._restore_manifest(
+                    document_fd,
+                    previous_manifest,
+                    expected_generation=generation_name,
+                    commit_guard=commit_guard,
+                )
             except BaseException as restore_error:
                 try:
                     current = self._read_json(document_fd, "current.json", missing_message="current manifest is missing")
@@ -644,13 +718,34 @@ class AgentArtifactStore:
             os.close(generations_fd)
         try:
             try:
-                self._cleanup_generation_tree(document_fd, generation_name)
+                if commit_guard is not None:
+                    commit_guard()
+                current = self._read_json(
+                    document_fd,
+                    "current.json",
+                    missing_message="current manifest is missing",
+                )
+                selected_generation = current.get("generation")
+                if (
+                    not isinstance(selected_generation, str)
+                    or _GENERATION_NAME.fullmatch(selected_generation) is None
+                ):
+                    raise ArtifactError("current manifest is invalid")
+                self._cleanup_generation_tree(
+                    document_fd, selected_generation
+                )
             except BaseException:
                 pass
         finally:
             self._fsync_fd(document_fd)
 
-    def save(self, document: Document, source_bytes: bytes | None = None) -> None:
+    def save(
+        self,
+        document: Document,
+        source_bytes: bytes | None = None,
+        *,
+        commit_guard: Callable[[], None] | None = None,
+    ) -> None:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", UserWarning)
@@ -661,6 +756,8 @@ class AgentArtifactStore:
         self._validate_id(document.doc_id, kind="document")
         if source_bytes is not None and not isinstance(source_bytes, bytes):
             raise TypeError("source_bytes must be bytes or None")
+        if commit_guard is not None and not callable(commit_guard):
+            raise TypeError("commit_guard must be callable or None")
         with self._locked_document_handle(document.doc_id, create=True) as (directory, directory_fd, root_fd):
             assert directory_fd is not None
             self._fsync_fd(root_fd)
@@ -675,7 +772,13 @@ class AgentArtifactStore:
                             source = self._read_bytes(generation_fd, "source.docx", missing_message="source artifact is missing")
                 except ArtifactNotFound:
                     source = None
-            self._save_generation(directory_fd, directory, document, source)
+            self._save_generation(
+                directory_fd,
+                directory,
+                document,
+                source,
+                commit_guard=commit_guard,
+            )
 
     @staticmethod
     def _read_bytes(directory_fd: int, name: str, *, missing_message: str) -> bytes:

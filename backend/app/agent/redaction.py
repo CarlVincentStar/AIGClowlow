@@ -60,7 +60,8 @@ _CREDENTIAL_HEADER_NAME = (
     r"set[\s_.-]*cookie|cookie)"
 )
 _CREDENTIAL_HEADER_LINE = re.compile(
-    rf"(?i)(?P<prefix>(?<![A-Za-z0-9_]){_CREDENTIAL_HEADER_NAME}"
+    rf"(?i)(?P<prefix>(?<![A-Za-z0-9_])(?P<header_quote>[\"']?)"
+    rf"{_CREDENTIAL_HEADER_NAME}(?P=header_quote)"
     r"[\t ]*[:=][\t ]*)"
     r"[^\r\n]*"
 )
@@ -76,6 +77,7 @@ _TEXT_CREDENTIAL_VALUE = (
 _CREDENTIAL_ASSIGNMENT = re.compile(
     rf"(?i)(?P<prefix>(?:\"{_TEXT_CREDENTIAL_KEY}\"|"
     rf"'{_TEXT_CREDENTIAL_KEY}'|{_TEXT_CREDENTIAL_KEY})\s*[:=]\s*)"
+    r"(?!\[REDACTED\](?:$|[\s,;}\]]))"
     rf"{_TEXT_CREDENTIAL_VALUE}"
 )
 _BEARER = re.compile(r"(?i)\bbearer\s+[^\s,;]+")

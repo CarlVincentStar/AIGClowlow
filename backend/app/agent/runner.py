@@ -82,6 +82,30 @@ class DocumentUnavailable(RunnerError):
     """The run document cannot be recovered from bounded storage."""
 
 
+class _LeaseCommitGuard:
+    """Sticky lease authority shared by heartbeat and artifact promotion."""
+
+    def __init__(self, renew: Callable[[], None]) -> None:
+        self._renew = renew
+        self._lock = threading.Lock()
+        self._failure: BaseException | None = None
+
+    def check_and_renew(self) -> None:
+        with self._lock:
+            if self._failure is not None:
+                raise self._failure
+            try:
+                self._renew()
+            except BaseException as exc:
+                self._failure = exc
+                raise
+
+    @property
+    def failure(self) -> BaseException | None:
+        with self._lock:
+            return self._failure
+
+
 class _ArtifactPersistenceBoundary:
     """Track an exact runner-owned artifact commit without exposing a receipt."""
 
@@ -91,10 +115,12 @@ class _ArtifactPersistenceBoundary:
         *,
         doc_id: str,
         source_bytes: bytes | None,
+        commit_guard: Callable[[], None],
     ) -> None:
         self._delegate = delegate
         self._doc_id = doc_id
         self._source_bytes = source_bytes
+        self._commit_guard = commit_guard
         self._persisted_document: Document | None = None
 
     def save(
@@ -105,7 +131,11 @@ class _ArtifactPersistenceBoundary:
         # The tool cannot replace the frozen source package.  A successful
         # return is the private proof used by the runner to avoid a second,
         # failure-prone commit of the same mutation.
-        self._delegate.save(document, self._source_bytes)
+        self._delegate.save(
+            document,
+            self._source_bytes,
+            commit_guard=self._commit_guard,
+        )
         self._persisted_document = document.model_copy(deep=True)
 
     def proves(self, document: Document) -> bool:
@@ -345,9 +375,10 @@ class AgentRunner:
                 continue
         raise RunnerStalled("control event could not be committed")
 
-    @staticmethod
-    def _step_id(run: AgentRunSnapshot) -> str:
-        return f"step-{run.plan_revision + 1}"
+    def _step_id(self, run: AgentRunSnapshot) -> str:
+        return self.repository.next_planner_step_id(
+            run.run_id, run.plan_revision
+        )
 
     @staticmethod
     def _tool_idempotency_key(run_id: str, step_id: str) -> str:
@@ -594,18 +625,21 @@ class AgentRunner:
         run_id: str,
         owner: str,
         operation: Awaitable[_AwaitedResult],
+        *,
+        lease_guard: _LeaseCommitGuard | None = None,
     ) -> _AwaitedResult:
         loop = asyncio.get_running_loop()
         stop = threading.Event()
         lease_lost = asyncio.Event()
-        heartbeat_errors: list[BaseException] = []
+        guard = lease_guard or _LeaseCommitGuard(
+            lambda: self._heartbeat(run_id, owner)
+        )
 
         def monitor() -> None:
             while not stop.wait(self._lease_heartbeat_interval):
                 try:
-                    self._heartbeat(run_id, owner)
-                except BaseException as exc:
-                    heartbeat_errors.append(exc)
+                    guard.check_and_renew()
+                except BaseException:
                     try:
                         loop.call_soon_threadsafe(lease_lost.set)
                     except RuntimeError:
@@ -626,44 +660,76 @@ class AgentRunner:
                     {operation_task, lease_lost_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                if lease_lost_task in done and heartbeat_errors:
+                if lease_lost_task in done and guard.failure is not None:
                     operation_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await operation_task
-                    raise heartbeat_errors[0]
+                    await self._drain_task(operation_task)
+                    failure = guard.failure
+                    assert failure is not None
+                    raise failure
                 if operation_task in done:
                     return await operation_task
         finally:
             if not operation_task.done():
                 operation_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await operation_task
+            await self._drain_task(operation_task)
             stop.set()
             lease_lost_task.cancel()
             with suppress(asyncio.CancelledError):
                 await lease_lost_task
             heartbeat_thread.join(timeout=6)
 
+    @staticmethod
+    async def _drain_task(task: asyncio.Task[Any]) -> None:
+        """Wait for a task despite repeated cancellation of the waiter."""
+
+        waiter = asyncio.current_task()
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.done():
+                    break
+                if waiter is not None:
+                    waiter.uncancel()
+            except BaseException:
+                break
+        with suppress(BaseException):
+            task.result()
+
     async def _execute_sync_with_lease_heartbeat(
         self,
         run_id: str,
         owner: str,
         operation: Callable[[], _AwaitedResult],
+        *,
+        lease_guard: _LeaseCommitGuard | None = None,
     ) -> _AwaitedResult:
         async def wait_for_sync_completion() -> _AwaitedResult:
             sync_task = asyncio.create_task(asyncio.to_thread(operation))
-            try:
-                return await asyncio.shield(sync_task)
-            except asyncio.CancelledError:
-                # asyncio cancellation cannot stop the worker thread.  Keep
-                # the lease heartbeat alive and wait until the write/load has
-                # reached a definite boundary before propagating cancellation.
-                with suppress(asyncio.CancelledError):
+            waiter = asyncio.current_task()
+            cancellation_received = False
+            while not sync_task.done():
+                try:
                     await asyncio.shield(sync_task)
+                except asyncio.CancelledError:
+                    cancellation_received = True
+                    if waiter is not None:
+                        waiter.uncancel()
+            try:
+                result = sync_task.result()
+            except BaseException:
+                if cancellation_received:
+                    raise asyncio.CancelledError
                 raise
+            if cancellation_received:
+                raise asyncio.CancelledError
+            return result
 
         return await self._execute_with_lease_heartbeat(
-            run_id, owner, wait_for_sync_completion()
+            run_id,
+            owner,
+            wait_for_sync_completion(),
+            lease_guard=lease_guard,
         )
 
     def _append_tool_outcome_with_retry(
@@ -743,10 +809,14 @@ class AgentRunner:
             run.run_id, owner, lambda: self._style_prompt(run)
         )
         before_observations = self._observations(run.run_id)
+        lease_guard = _LeaseCommitGuard(
+            lambda: self._heartbeat(run.run_id, owner)
+        )
         artifact_boundary = _ArtifactPersistenceBoundary(
             self.artifact_store,
             doc_id=run.doc_id,
             source_bytes=source_bytes,
+            commit_guard=lease_guard.check_and_renew,
         )
         gate = DurableProviderCallGate(
             repository=self.repository,
@@ -774,6 +844,7 @@ class AgentRunner:
                 self.registry.execute(
                     decision.tool_name, dict(decision.arguments), context
                 ),
+                lease_guard=lease_guard,
             )
         except BaseException:
             # Tool implementations may mutate the in-memory document before an
@@ -799,12 +870,16 @@ class AgentRunner:
                     run.run_id,
                     owner,
                     lambda: artifact_boundary.save(document),
+                    lease_guard=lease_guard,
                 )
+            except LeaseLost:
+                raise
             except Exception:
                 recoverable = await self._execute_sync_with_lease_heartbeat(
                     run.run_id,
                     owner,
                     lambda: artifact_boundary.verifies_recoverable(document),
+                    lease_guard=lease_guard,
                 )
                 if not recoverable:
                     # Storage may have committed a different mutation before
@@ -1304,7 +1379,10 @@ class AgentRunner:
             step_id=step_id,
             kind="interrupted_planner_call",
             reason="An interrupted planner call cannot be safely replayed.",
-            allowed_resolutions=("end_run_for_manual_review",),
+            allowed_resolutions=(
+                "continue_without_failed_segments",
+                "end_run_for_manual_review",
+            ),
             details={"planner_calls_reserved": pending},
             planner_calls=pending,
             planner_outcome=True,

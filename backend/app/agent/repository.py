@@ -650,15 +650,20 @@ class AgentRepository:
                     raise ProviderReservationRejected(
                         "provider call is not authorized"
                     )
-                consumed = int(
-                    connection.execute(
-                        "SELECT COUNT(*) FROM agent_provider_call_reservations WHERE run_id = ?",
-                        (run_id,),
-                    ).fetchone()[0]
-                )
+                reservation_counts = connection.execute(
+                    """SELECT
+                    SUM(CASE WHEN status = 'committed' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END)
+                    FROM agent_provider_call_reservations WHERE run_id = ?""",
+                    (run_id,),
+                ).fetchone()
+                committed = int(reservation_counts[0] or 0)
+                pending = int(reservation_counts[1] or 0)
                 # Preserve safety for a database upgraded from an earlier
                 # snapshot that already contains committed usage but no ledger.
-                consumed = max(consumed, snapshot.usage.provider_calls)
+                # Pending rows have not reached the event-derived snapshot, so
+                # they must be added after reconciling its committed baseline.
+                consumed = max(committed, snapshot.usage.provider_calls) + pending
                 if consumed >= snapshot.budget.max_provider_calls:
                     raise ProviderReservationBudgetExhausted(
                         "provider call budget exhausted"
@@ -728,6 +733,28 @@ class AgentRepository:
             raise RepositoryError("planner reservation state is inconsistent")
         return str(rows[0]["step_id"])
 
+    def next_planner_step_id(self, run_id: str, plan_revision: int) -> str:
+        """Return a fresh ordered identity after every settled planner turn."""
+
+        run_id = self._bounded_storage_id(run_id, name="run_id")
+        if type(plan_revision) is not int or plan_revision < 0:
+            raise ValueError("plan_revision must be a nonnegative integer")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT DISTINCT step_id
+                FROM agent_planner_call_reservations WHERE run_id = ?""",
+                (run_id,),
+            ).fetchall()
+        highest_reserved_ordinal = 0
+        for row in rows:
+            step_id = str(row["step_id"])
+            suffix = step_id.removeprefix("step-")
+            if step_id.startswith("step-") and suffix.isdigit():
+                highest_reserved_ordinal = max(
+                    highest_reserved_ordinal, int(suffix)
+                )
+        return f"step-{max(plan_revision, highest_reserved_ordinal) + 1}"
+
     def reserve_planner_call(
         self,
         run_id: str,
@@ -775,13 +802,16 @@ class AgentRepository:
                     raise PlannerReservationRejected(
                         "planner call is not authorized"
                     )
-                consumed = int(
-                    connection.execute(
-                        "SELECT COUNT(*) FROM agent_planner_call_reservations WHERE run_id = ?",
-                        (run_id,),
-                    ).fetchone()[0]
-                )
-                consumed = max(consumed, snapshot.usage.planner_calls)
+                reservation_counts = connection.execute(
+                    """SELECT
+                    SUM(CASE WHEN status = 'committed' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END)
+                    FROM agent_planner_call_reservations WHERE run_id = ?""",
+                    (run_id,),
+                ).fetchone()
+                committed = int(reservation_counts[0] or 0)
+                pending = int(reservation_counts[1] or 0)
+                consumed = max(committed, snapshot.usage.planner_calls) + pending
                 if consumed >= snapshot.budget.max_planner_calls:
                     raise PlannerReservationBudgetExhausted(
                         "planner call budget exhausted"

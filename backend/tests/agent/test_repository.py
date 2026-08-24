@@ -16,6 +16,7 @@ from app.agent.repository import (
     LeaseLost,
     RepositoryError,
 )
+from app.agent.redaction import redact_event_payload
 
 
 UTC = timezone.utc
@@ -154,6 +155,40 @@ def test_run_terminal_reservation_reconciliation_requires_exact_integer_counts(
         )
 
     assert repo.list_events("run-1") == []
+
+
+def test_next_planner_step_advances_past_noncontiguous_legacy_step_ids(tmp_path):
+    repo = setup_repo(tmp_path)
+    repo.append_event(event(), expected_version=0)
+    assert repo.acquire_lease("run-1", "worker-a", COMMIT_TIME, ttl_seconds=30)
+    repo.reserve_planner_call(
+        "run-1",
+        "worker-a",
+        "step-2",
+        "legacy-planner-reservation",
+        "initial",
+        COMMIT_TIME,
+    )
+    current = repo.get_run("run-1")
+    assert current is not None
+    repo.append_planner_outcome_guarded(
+        event(
+            sequence=2,
+            event_type="checkpoint.requested",
+            payload={
+                "checkpoint_id": "legacy-planner-checkpoint",
+                "kind": "interrupted_planner_call",
+                "reason": "Legacy planner attempt was interrupted.",
+                "allowed_resolutions": ["end_run_for_manual_review"],
+                "planner_calls": 1,
+            },
+        ),
+        current.version,
+        "worker-a",
+        COMMIT_TIME,
+    )
+
+    assert repo.next_planner_step_id("run-1", plan_revision=0) == "step-3"
 
 
 def test_create_run_duplicate_is_stable_and_non_leaking(tmp_path):
@@ -311,6 +346,39 @@ def test_credential_headers_are_redacted_when_prefixed_by_prose_or_bullets(tmp_p
     assert "- " in summary
     assert "Observed " in summary
     assert explanation in summary
+
+
+def test_quoted_unknown_scheme_headers_are_redacted_once_and_persist_safely(
+    tmp_path,
+):
+    repo = setup_repo(tmp_path)
+    secrets = {"digest-secret", "token-secret"}
+    repo.append_event(
+        event(
+            payload={
+                "reason_summary": (
+                    'header dump: "Authorization": Digest username="u", '
+                    'response="digest-secret"; keep\n'
+                    "'Proxy-Authorization'=Negotiate token-secret\r\n"
+                    'Authorization: [REDACTED]'
+                )
+            }
+        ),
+        expected_version=0,
+    )
+
+    stored = repo.list_events("run-1")[0]
+    summary = stored.payload["reason_summary"]
+    assert not any(secret in summary for secret in secrets)
+    assert "header dump: " in summary
+    assert summary.count("[REDACTED]") == 3
+    assert "[REDACTED]]" not in summary
+    rerun, status = redact_event_payload(stored.payload)
+    assert rerun == stored.payload
+    assert status == "clean"
+    with sqlite3.connect(tmp_path / "agent.sqlite3") as connection:
+        raw = connection.execute("select event_json from agent_events").fetchone()[0]
+    assert not any(secret in raw for secret in secrets)
 
 
 def test_event_database_redacts_cookie_and_authorization_parent_containers(tmp_path):
