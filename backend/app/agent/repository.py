@@ -911,6 +911,64 @@ class AgentRepository:
             connection.commit()
             return True
 
+    def commit_with_live_lease(
+        self,
+        run_id: str,
+        owner: str,
+        now: datetime,
+        ttl_seconds: int,
+        callback: Callable[[], Any],
+    ) -> Any:
+        """Run one external commit while lease takeover is transactionally blocked."""
+
+        owner, now, ttl_seconds = self._lease_args(owner, now, ttl_seconds)
+        if not callable(callback):
+            raise ValueError("callback must be callable")
+        with self._connection() as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                commit_time = self._commit_time()
+                effective_now = max(now, commit_time)
+                row = connection.execute(
+                    """SELECT lease_owner, lease_expires_at, heartbeat_at
+                    FROM agent_runs WHERE run_id = ?""",
+                    (run_id,),
+                ).fetchone()
+                if row is None:
+                    raise RunNotFound("run does not exist")
+                expiry = _parse_iso(row["lease_expires_at"])
+                heartbeat_at = _parse_iso(row["heartbeat_at"])
+                if (
+                    row["lease_owner"] != owner
+                    or expiry is None
+                    or expiry <= effective_now
+                    or (
+                        heartbeat_at is not None
+                        and effective_now < heartbeat_at
+                    )
+                ):
+                    raise LeaseLost("run lease is not live")
+                result = callback()
+                completed_at = max(effective_now, self._commit_time())
+                updated = connection.execute(
+                    """UPDATE agent_runs
+                    SET lease_expires_at = ?, heartbeat_at = ?
+                    WHERE run_id = ? AND lease_owner = ?""",
+                    (
+                        _iso(completed_at + timedelta(seconds=ttl_seconds)),
+                        _iso(completed_at),
+                        run_id,
+                        owner,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise LeaseLost("run lease is not live")
+                connection.commit()
+                return result
+            except BaseException:
+                connection.rollback()
+                raise
+
     def release_lease(self, run_id: str, owner: str) -> None:
         if not isinstance(owner, str) or not owner.strip() or len(owner.strip()) > _MAX_OWNER_LENGTH:
             raise ValueError("owner must be nonblank and bounded")

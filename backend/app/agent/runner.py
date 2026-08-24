@@ -85,8 +85,13 @@ class DocumentUnavailable(RunnerError):
 class _LeaseCommitGuard:
     """Sticky lease authority shared by heartbeat and artifact promotion."""
 
-    def __init__(self, renew: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        renew: Callable[[], None],
+        commit: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
         self._renew = renew
+        self._commit = commit
         self._lock = threading.Lock()
         self._failure: BaseException | None = None
 
@@ -96,6 +101,20 @@ class _LeaseCommitGuard:
                 raise self._failure
             try:
                 self._renew()
+            except BaseException as exc:
+                self._failure = exc
+                raise
+
+    def commit_mutation(self, operation: Callable[[], None]) -> None:
+        with self._lock:
+            if self._failure is not None:
+                raise self._failure
+            try:
+                if self._commit is None:
+                    self._renew()
+                    operation()
+                else:
+                    self._commit(operation)
             except BaseException as exc:
                 self._failure = exc
                 raise
@@ -116,11 +135,13 @@ class _ArtifactPersistenceBoundary:
         doc_id: str,
         source_bytes: bytes | None,
         commit_guard: Callable[[], None],
+        commit_fence: Callable[[Callable[[], None]], None],
     ) -> None:
         self._delegate = delegate
         self._doc_id = doc_id
         self._source_bytes = source_bytes
         self._commit_guard = commit_guard
+        self._commit_fence = commit_fence
         self._persisted_document: Document | None = None
 
     def save(
@@ -135,6 +156,7 @@ class _ArtifactPersistenceBoundary:
             document,
             self._source_bytes,
             commit_guard=self._commit_guard,
+            commit_fence=self._commit_fence,
         )
         self._persisted_document = document.model_copy(deep=True)
 
@@ -810,13 +832,21 @@ class AgentRunner:
         )
         before_observations = self._observations(run.run_id)
         lease_guard = _LeaseCommitGuard(
-            lambda: self._heartbeat(run.run_id, owner)
+            lambda: self._heartbeat(run.run_id, owner),
+            lambda operation: self.repository.commit_with_live_lease(
+                run.run_id,
+                owner,
+                self._now(),
+                _LEASE_SECONDS,
+                operation,
+            ),
         )
         artifact_boundary = _ArtifactPersistenceBoundary(
             self.artifact_store,
             doc_id=run.doc_id,
             source_bytes=source_bytes,
             commit_guard=lease_guard.check_and_renew,
+            commit_fence=lease_guard.commit_mutation,
         )
         gate = DurableProviderCallGate(
             repository=self.repository,

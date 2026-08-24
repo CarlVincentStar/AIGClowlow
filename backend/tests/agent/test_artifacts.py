@@ -1,4 +1,5 @@
 import json
+import multiprocessing
 import os
 import socket
 import threading
@@ -8,6 +9,8 @@ from pathlib import Path
 import pytest
 
 from app.agent.artifacts import AgentArtifactStore, ArtifactError, CorruptArtifact, UnsafeArtifactPath
+from app.agent.domain import AgentRunSnapshot
+from app.agent.repository import AgentRepository, LeaseLost
 from app.models.document import Document, Segment
 from app.services.style_controls import DENSITY_GUIDANCE, STYLE_GUIDANCE, build_style_prompt
 
@@ -22,6 +25,100 @@ def _document(doc_id="doc-1"):
         filename="paper.docx",
         segments=[Segment(seg_id=0, type="paragraph", text="正文 😀")],
     )
+
+
+def _save_artifact_in_process(
+    root: str,
+    document_payload: dict,
+    source: bytes,
+    started,
+    committed,
+    guard_reached=None,
+    release_guard=None,
+    pause_guard_call=1,
+):
+    store = AgentArtifactStore(Path(root))
+    document = Document.model_validate(document_payload)
+    started.set()
+    guard_calls = 0
+
+    def commit_guard() -> None:
+        nonlocal guard_calls
+        guard_calls += 1
+        if guard_calls != pause_guard_call:
+            return
+        guard_reached.set()
+        if not release_guard.wait(timeout=5):
+            raise RuntimeError("test commit guard release timed out")
+
+    store.save(
+        document,
+        source_bytes=source,
+        commit_guard=commit_guard if guard_reached is not None else None,
+    )
+    committed.set()
+
+
+def _load_artifact_in_process(
+    root: str,
+    manifest_read,
+    release_read,
+    loaded,
+):
+    store = AgentArtifactStore(Path(root))
+    original_read_json = store._read_json
+
+    def blocking_read_json(directory_fd, name, *, missing_message):
+        payload = original_read_json(
+            directory_fd, name, missing_message=missing_message
+        )
+        if name == "current.json":
+            manifest_read.set()
+            if not release_read.wait(timeout=5):
+                raise RuntimeError("test artifact read release timed out")
+        return payload
+
+    store._read_json = blocking_read_json
+    document, source = store.load("doc-1")
+    if document.segments[0].text != "initial-document":
+        raise AssertionError("reader observed the wrong document generation")
+    if source != b"initial-source":
+        raise AssertionError("reader observed the wrong source generation")
+    loaded.set()
+
+
+def _delete_artifact_in_process(
+    root: str,
+    removed,
+    release_delete,
+    completed,
+):
+    store = AgentArtifactStore(Path(root))
+    original_delete = store._delete_from_handle
+
+    def blocking_delete(
+        doc_id,
+        directory,
+        directory_fd,
+        root_fd,
+        active_doc_ids=None,
+    ):
+        result = original_delete(
+            doc_id,
+            directory,
+            directory_fd,
+            root_fd,
+            active_doc_ids,
+        )
+        removed.set()
+        if not release_delete.wait(timeout=5):
+            raise RuntimeError("test artifact delete release timed out")
+        return result
+
+    store._delete_from_handle = blocking_delete
+    if not store.delete("doc-1"):
+        raise AssertionError("test artifact was not deleted")
+    completed.set()
 
 
 def test_snapshot_round_trip_is_private_and_preserves_source(tmp_path):
@@ -115,6 +212,265 @@ def test_snapshot_update_without_source_keeps_existing_source(tmp_path):
     restored, source = store.load("doc-1")
     assert restored.segments[0].text == "updated"
     assert source == b"original"
+
+
+def test_cross_process_writer_cannot_overtake_guarded_generation_promotion(
+    tmp_path,
+):
+    root = tmp_path / "artifacts"
+    store = AgentArtifactStore(root)
+    store.save(_document(), source_bytes=b"initial-source")
+    old_document = _document()
+    old_document.segments[0].text = "old-owner-document"
+    new_document = _document()
+    new_document.segments[0].text = "new-owner-document"
+    process_context = multiprocessing.get_context("spawn")
+    old_started = process_context.Event()
+    old_guard_reached = process_context.Event()
+    release_old_guard = process_context.Event()
+    old_committed = process_context.Event()
+    new_started = process_context.Event()
+    new_committed = process_context.Event()
+    old_process = process_context.Process(
+        target=_save_artifact_in_process,
+        args=(
+            str(root),
+            old_document.model_dump(mode="json"),
+            b"old-owner-source",
+            old_started,
+            old_committed,
+            old_guard_reached,
+            release_old_guard,
+            5,
+        ),
+    )
+    new_process = process_context.Process(
+        target=_save_artifact_in_process,
+        args=(
+            str(root),
+            new_document.model_dump(mode="json"),
+            b"new-owner-source",
+            new_started,
+            new_committed,
+        ),
+    )
+
+    old_process.start()
+    assert old_started.wait(timeout=3)
+    assert old_guard_reached.wait(timeout=3)
+    new_process.start()
+    assert new_started.wait(timeout=3)
+    assert not new_committed.wait(timeout=0.2)
+    release_old_guard.set()
+    old_process.join(timeout=5)
+    new_process.join(timeout=5)
+
+    assert old_process.exitcode == 0
+    assert new_process.exitcode == 0
+    assert old_committed.is_set()
+    assert new_committed.is_set()
+    restored, source = store.load("doc-1")
+    assert restored == new_document
+    assert source == b"new-owner-source"
+
+
+def test_cross_process_load_keeps_selected_generation_until_read_completes(
+    tmp_path,
+):
+    root = tmp_path / "artifacts"
+    store = AgentArtifactStore(root)
+    initial = _document()
+    initial.segments[0].text = "initial-document"
+    store.save(initial, source_bytes=b"initial-source")
+    updated = _document()
+    updated.segments[0].text = "updated-document"
+    process_context = multiprocessing.get_context("spawn")
+    manifest_read = process_context.Event()
+    release_read = process_context.Event()
+    loaded = process_context.Event()
+    writer_started = process_context.Event()
+    writer_committed = process_context.Event()
+    reader = process_context.Process(
+        target=_load_artifact_in_process,
+        args=(str(root), manifest_read, release_read, loaded),
+    )
+    writer = process_context.Process(
+        target=_save_artifact_in_process,
+        args=(
+            str(root),
+            updated.model_dump(mode="json"),
+            b"updated-source",
+            writer_started,
+            writer_committed,
+        ),
+    )
+
+    reader.start()
+    assert manifest_read.wait(timeout=3)
+    writer.start()
+    assert writer_started.wait(timeout=3)
+    assert not writer_committed.wait(timeout=0.2)
+    release_read.set()
+    reader.join(timeout=5)
+    writer.join(timeout=5)
+
+    assert reader.exitcode == 0
+    assert writer.exitcode == 0
+    assert loaded.is_set()
+    assert writer_committed.is_set()
+    restored, source = store.load("doc-1")
+    assert restored == updated
+    assert source == b"updated-source"
+
+
+def test_cross_process_writer_waits_for_deleted_directory_lifecycle_to_finish(
+    tmp_path,
+):
+    root = tmp_path / "artifacts"
+    store = AgentArtifactStore(root)
+    store.save(_document(), source_bytes=b"initial-source")
+    replacement = _document()
+    replacement.segments[0].text = "replacement-document"
+    process_context = multiprocessing.get_context("spawn")
+    removed = process_context.Event()
+    release_delete = process_context.Event()
+    delete_completed = process_context.Event()
+    writer_started = process_context.Event()
+    writer_committed = process_context.Event()
+    deleter = process_context.Process(
+        target=_delete_artifact_in_process,
+        args=(str(root), removed, release_delete, delete_completed),
+    )
+    writer = process_context.Process(
+        target=_save_artifact_in_process,
+        args=(
+            str(root),
+            replacement.model_dump(mode="json"),
+            b"replacement-source",
+            writer_started,
+            writer_committed,
+        ),
+    )
+
+    deleter.start()
+    assert removed.wait(timeout=3)
+    writer.start()
+    assert writer_started.wait(timeout=3)
+    assert not writer_committed.wait(timeout=0.2)
+    release_delete.set()
+    deleter.join(timeout=5)
+    writer.join(timeout=5)
+
+    assert deleter.exitcode == 0
+    assert writer.exitcode == 0
+    assert delete_completed.is_set()
+    assert writer_committed.is_set()
+    restored, source = store.load("doc-1")
+    assert restored == replacement
+    assert source == b"replacement-source"
+
+
+def test_taken_over_lease_prevents_old_manifest_callback_and_preserves_new_artifact(
+    tmp_path,
+):
+    now_box = [datetime(2026, 8, 24, 12, tzinfo=timezone.utc)]
+    repo = AgentRepository(tmp_path / "agent.sqlite3", clock=lambda: now_box[0])
+    repo.initialize()
+    repo.create_run(
+        AgentRunSnapshot(
+            run_id="run-1",
+            doc_id="doc-1",
+            goal="persist an exact artifact",
+            constraints={
+                "language": "zh",
+                "strength": "standard",
+                "authorized_editable_ids": [0],
+            },
+            budget={"max_provider_calls": 1},
+            planner="deterministic",
+            created_at=now_box[0],
+            updated_at=now_box[0],
+        )
+    )
+    assert repo.acquire_lease("run-1", "old-owner", now_box[0], 30)
+    root = tmp_path / "artifacts"
+    store = AgentArtifactStore(root)
+    store.save(_document(), source_bytes=b"initial-source")
+    old_document = _document()
+    old_document.segments[0].text = "old-owner-document"
+    new_document = _document()
+    new_document.segments[0].text = "new-owner-document"
+    old_guard_reached = threading.Event()
+    release_old_guard = threading.Event()
+    new_started = threading.Event()
+    old_errors: list[BaseException] = []
+    new_errors: list[BaseException] = []
+    old_manifest_callbacks = 0
+    guard_calls = 0
+
+    def old_guard() -> None:
+        nonlocal guard_calls
+        guard_calls += 1
+        if guard_calls == 4:
+            old_guard_reached.set()
+            assert release_old_guard.wait(timeout=5)
+
+    def old_fence(operation) -> None:
+        def counted_promotion() -> None:
+            nonlocal old_manifest_callbacks
+            old_manifest_callbacks += 1
+            operation()
+
+        repo.commit_with_live_lease(
+            "run-1", "old-owner", now_box[0], 30, counted_promotion
+        )
+
+    def save_old() -> None:
+        try:
+            AgentArtifactStore(root).save(
+                old_document,
+                source_bytes=b"old-owner-source",
+                commit_guard=old_guard,
+                commit_fence=old_fence,
+            )
+        except BaseException as exc:
+            old_errors.append(exc)
+
+    old_worker = threading.Thread(target=save_old)
+    old_worker.start()
+    assert old_guard_reached.wait(timeout=5)
+    now_box[0] += timedelta(seconds=31)
+    assert repo.acquire_lease("run-1", "new-owner", now_box[0], 30)
+
+    def save_new() -> None:
+        new_started.set()
+        try:
+            AgentArtifactStore(root).save(
+                new_document,
+                source_bytes=b"new-owner-source",
+                commit_fence=lambda operation: repo.commit_with_live_lease(
+                    "run-1", "new-owner", now_box[0], 30, operation
+                ),
+            )
+        except BaseException as exc:
+            new_errors.append(exc)
+
+    new_worker = threading.Thread(target=save_new)
+    new_worker.start()
+    assert new_started.wait(timeout=5)
+    release_old_guard.set()
+    old_worker.join(timeout=5)
+    new_worker.join(timeout=5)
+
+    assert not old_worker.is_alive()
+    assert not new_worker.is_alive()
+    assert len(old_errors) == 1
+    assert isinstance(old_errors[0], LeaseLost)
+    assert old_manifest_callbacks == 0
+    assert new_errors == []
+    restored, source = store.load("doc-1")
+    assert restored == new_document
+    assert source == b"new-owner-source"
 
 
 def test_atomic_write_failure_cleans_temp_and_keeps_previous_snapshot(tmp_path, monkeypatch):
@@ -574,14 +930,26 @@ def test_delete_expired_rechecks_active_ids_before_delete(tmp_path):
     active: set[str] = set()
     entered = threading.Event()
     release = threading.Event()
-    original_delete = store._delete_locked
+    original_delete = store._delete_from_handle
 
-    def gated_delete(doc_id, active_doc_ids=None):
+    def gated_delete(
+        doc_id,
+        directory,
+        directory_fd,
+        root_fd,
+        active_doc_ids=None,
+    ):
         entered.set()
         assert release.wait(timeout=5)
-        return original_delete(doc_id, active_doc_ids)
+        return original_delete(
+            doc_id,
+            directory,
+            directory_fd,
+            root_fd,
+            active_doc_ids,
+        )
 
-    store._delete_locked = gated_delete
+    store._delete_from_handle = gated_delete
     result: list[str] = []
     worker = threading.Thread(target=lambda: result.extend(store.delete_expired(cutoff, active)))
     worker.start()

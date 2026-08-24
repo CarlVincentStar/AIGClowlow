@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import errno
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - rejected by the platform capability check
+    fcntl = None  # type: ignore[assignment]
 import inspect
 import json
 import math
@@ -33,6 +38,8 @@ _LEGACY_SEGMENT_FIELDS = _SEGMENT_FIELDS - {"failure_code"}
 _PLACEHOLDER_FIELDS = {"after_seg_id", "kind", "ref", "rows", "cols", "cell_seg_ids", "content_type", "data_base64"}
 _QUALITY_FIELDS = {"action", "evidence_level", "meaning_check_status", "overall_score", "changed_ratio", "attempts", "issues", "retry_hint", "risk_before", "risk_after", "risk_delta", "selected_candidate", "candidate_count", "candidate_scores", "integrity_status", "integrity_issues", "integrity_anchors_before", "integrity_anchors_after"}
 _GENERATION_NAME = re.compile(r"^generation-[0-9a-f]{32}$")
+_CommitGuard = Callable[[], None]
+_CommitFence = Callable[[Callable[[], None]], None]
 
 
 class ArtifactError(Exception):
@@ -144,7 +151,7 @@ class AgentArtifactStore:
         except (AttributeError, TypeError, ValueError):
             supported = False
             replace_params = {}
-        if (os.name != "posix" or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW") or not supported or "src_dir_fd" not in replace_params):
+        if (os.name != "posix" or fcntl is None or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW") or not supported or "src_dir_fd" not in replace_params):
             raise ArtifactError("agent artifacts require POSIX dir_fd/O_NOFOLLOW/O_DIRECTORY support")
 
     def __init__(self, root: Path):
@@ -271,9 +278,24 @@ class AgentArtifactStore:
             raise UnsafeArtifactPath("artifact directory changed during access")
 
     @contextmanager
-    def _document_handle(self, doc_id: str, *, create: bool) -> Iterator[tuple[Path, int | None, int]]:
+    def _document_handle(
+        self,
+        doc_id: str,
+        *,
+        create: bool,
+        lifecycle_exclusive: bool,
+    ) -> Iterator[tuple[Path, int | None, int]]:
         self._validate_id(doc_id, kind="document")
         with self._root_handle() as root_fd:
+            assert fcntl is not None
+            try:
+                fcntl.flock(
+                    root_fd,
+                    fcntl.LOCK_EX if lifecycle_exclusive else fcntl.LOCK_SH,
+                )
+                self._verify_directory(self.root, root_fd)
+            except OSError as exc:
+                raise UnsafeArtifactPath("artifact root lock failed") from exc
             child_fd = self._open_child_directory(root_fd, doc_id, create=create)
             try:
                 yield self.root / doc_id, child_fd, root_fd
@@ -282,13 +304,56 @@ class AgentArtifactStore:
                     os.close(child_fd)
 
     @contextmanager
-    def _locked_document_handle(self, doc_id: str, *, create: bool) -> Iterator[tuple[Path, int | None, int]]:
+    def _flocked_document_handle(
+        self,
+        doc_id: str,
+        *,
+        create: bool,
+        exclusive: bool,
+        lifecycle_exclusive: bool = False,
+    ) -> Iterator[tuple[Path, int | None, int]]:
+        with self._document_handle(
+            doc_id,
+            create=create,
+            lifecycle_exclusive=lifecycle_exclusive,
+        ) as handle:
+            directory, directory_fd, _ = handle
+            if directory_fd is not None:
+                assert fcntl is not None
+                try:
+                    fcntl.flock(
+                        directory_fd,
+                        fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH,
+                    )
+                    # The directory may have been deleted or replaced while this
+                    # process waited for the cross-process lock.
+                    self._verify_directory(directory, directory_fd)
+                except OSError as exc:
+                    raise UnsafeArtifactPath("artifact directory lock failed") from exc
+            # Closing directory_fd in _document_handle releases the flock after
+            # the protected operation has completely left the critical section.
+            yield handle
+
+    @contextmanager
+    def _locked_document_handle(
+        self,
+        doc_id: str,
+        *,
+        create: bool,
+        exclusive: bool = True,
+    ) -> Iterator[tuple[Path, int | None, int]]:
         with _DOCUMENT_LOCKS.acquire(doc_id):
-            with self._document_handle(doc_id, create=create) as handle:
+            with self._flocked_document_handle(
+                doc_id,
+                create=create,
+                exclusive=exclusive,
+            ) as handle:
                 yield handle
 
     def document_dir(self, doc_id: str) -> Path:
-        with self._locked_document_handle(doc_id, create=False) as (path, _, _):
+        with self._locked_document_handle(
+            doc_id, create=False, exclusive=False
+        ) as (path, _, _):
             return path
 
     @staticmethod
@@ -392,42 +457,31 @@ class AgentArtifactStore:
         staged: dict[str, str],
         remove: set[str] | None = None,
         *,
-        commit_guard: Callable[[], None] | None = None,
+        commit_guard: _CommitGuard | None = None,
+        commit_fence: _CommitFence | None = None,
     ) -> None:
         backups: dict[str, str | None] = {}
         replaced: list[str] = []
         remove = remove or set()
-        try:
-            cls._verify_directory(directory, directory_fd)
-            for name in tuple(staged) + tuple(remove):
-                info = cls._reject_symlink(directory_fd, name, f"artifact file cannot be a symlink: {name}")
-                backup = None
-                if info is not None:
-                    if not stat.S_ISREG(info.st_mode):
-                        raise UnsafeArtifactPath(f"artifact file is not regular: {name}")
-                    backup = f".artifact-backup-{uuid.uuid4().hex}.tmp"
-                    if commit_guard is not None:
-                        commit_guard()
-                    os.rename(name, backup, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-                backups[name] = backup
-            for name, temp_name in staged.items():
-                if commit_guard is not None:
-                    commit_guard()
-                os.replace(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-                replaced.append(name)
-            for name in remove:
-                if commit_guard is not None:
-                    commit_guard()
-                cls._unlink_at(directory_fd, name)
-            cls._fsync_fd(directory_fd)
-        except BaseException:
-            rollback_allowed = True
-            if commit_guard is not None:
-                try:
-                    commit_guard()
-                except BaseException:
-                    rollback_allowed = False
-            if rollback_allowed:
+        def publish_bundle() -> None:
+            try:
+                cls._verify_directory(directory, directory_fd)
+                for name in tuple(staged) + tuple(remove):
+                    info = cls._reject_symlink(directory_fd, name, f"artifact file cannot be a symlink: {name}")
+                    backup = None
+                    if info is not None:
+                        if not stat.S_ISREG(info.st_mode):
+                            raise UnsafeArtifactPath(f"artifact file is not regular: {name}")
+                        backup = f".artifact-backup-{uuid.uuid4().hex}.tmp"
+                        os.rename(name, backup, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                    backups[name] = backup
+                for name, temp_name in staged.items():
+                    os.replace(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                    replaced.append(name)
+                for name in remove:
+                    cls._unlink_at(directory_fd, name)
+                cls._fsync_fd(directory_fd)
+            except BaseException:
                 for name in reversed(replaced):
                     cls._unlink_at(directory_fd, name)
                 for name, backup in backups.items():
@@ -436,7 +490,15 @@ class AgentArtifactStore:
                             os.rename(backup, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
                         except FileNotFoundError:
                             pass
-            raise
+                cls._fsync_fd(directory_fd)
+                raise
+
+        try:
+            cls._commit_mutation(
+                publish_bundle,
+                commit_guard=commit_guard,
+                commit_fence=commit_fence,
+            )
         finally:
             for temp_name in staged.values():
                 cls._unlink_at(directory_fd, temp_name)
@@ -491,6 +553,20 @@ class AgentArtifactStore:
                 pass
 
     @staticmethod
+    def _commit_mutation(
+        operation: Callable[[], None],
+        *,
+        commit_guard: _CommitGuard | None,
+        commit_fence: _CommitFence | None,
+    ) -> None:
+        if commit_fence is not None:
+            commit_fence(operation)
+            return
+        if commit_guard is not None:
+            commit_guard()
+        operation()
+
+    @staticmethod
     def _cleanup_generation_tree(document_fd: int, current: str | None) -> None:
         generations_fd = AgentArtifactStore._open_child_directory(document_fd, "generations", create=False)
         if generations_fd is None:
@@ -509,7 +585,8 @@ class AgentArtifactStore:
         document: Document,
         source: bytes | None,
         *,
-        commit_guard: Callable[[], None] | None = None,
+        commit_guard: _CommitGuard | None = None,
+        commit_fence: _CommitFence | None = None,
     ) -> None:
         staged: dict[str, str] = {}
         try:
@@ -524,6 +601,7 @@ class AgentArtifactStore:
                 staged,
                 remove=set() if source is not None else {"source.docx"},
                 commit_guard=commit_guard,
+                commit_fence=commit_fence,
             )
         except BaseException:
             self._cleanup_staged(document_fd, staged)
@@ -535,30 +613,42 @@ class AgentArtifactStore:
         previous_manifest: bytes | None,
         *,
         expected_generation: str,
-        commit_guard: Callable[[], None] | None = None,
+        commit_guard: _CommitGuard | None = None,
+        commit_fence: _CommitFence | None = None,
     ) -> None:
-        selected = self._read_json(
-            document_fd,
-            "current.json",
-            missing_message="current manifest is missing",
-        )
-        if selected.get("generation") != expected_generation:
-            raise ArtifactError("artifact generation changed before rollback")
-        if commit_guard is not None:
-            commit_guard()
-        if previous_manifest is None:
-            try:
-                os.unlink("current.json", dir_fd=document_fd)
-            except FileNotFoundError:
-                pass
-        else:
-            staged: dict[str, str] = {}
-            try:
-                staged["current.json"] = self._stage_file(document_fd, previous_manifest)
-                os.rename(staged["current.json"], "current.json", src_dir_fd=document_fd, dst_dir_fd=document_fd)
-            finally:
-                self._cleanup_staged(document_fd, staged)
-        self._fsync_fd(document_fd)
+        staged: dict[str, str] = {}
+        if previous_manifest is not None:
+            staged["current.json"] = self._stage_file(
+                document_fd, previous_manifest
+            )
+
+        def restore_manifest() -> None:
+            selected = self._read_json(
+                document_fd,
+                "current.json",
+                missing_message="current manifest is missing",
+            )
+            if selected.get("generation") != expected_generation:
+                raise ArtifactError("artifact generation changed before rollback")
+            if previous_manifest is None:
+                self._unlink_at(document_fd, "current.json")
+            else:
+                os.replace(
+                    staged["current.json"],
+                    "current.json",
+                    src_dir_fd=document_fd,
+                    dst_dir_fd=document_fd,
+                )
+            self._fsync_fd(document_fd)
+
+        try:
+            self._commit_mutation(
+                restore_manifest,
+                commit_guard=commit_guard,
+                commit_fence=commit_fence,
+            )
+        finally:
+            self._cleanup_staged(document_fd, staged)
         if previous_manifest is None:
             try:
                 self._read_bytes(document_fd, "current.json", missing_message="current manifest remains present")
@@ -589,7 +679,8 @@ class AgentArtifactStore:
         document: Document,
         source: bytes | None,
         *,
-        commit_guard: Callable[[], None] | None = None,
+        commit_guard: _CommitGuard | None = None,
+        commit_fence: _CommitFence | None = None,
     ) -> None:
         generations_fd = self._open_child_directory(document_fd, "generations", create=True)
         assert generations_fd is not None
@@ -631,11 +722,22 @@ class AgentArtifactStore:
             published = True
             self._fsync_fd(generations_fd)
             manifest_staged["current.json"] = self._stage_file(document_fd, self._json_bytes({"doc_id": document.doc_id, "generation": generation_name}))
-            if commit_guard is not None:
-                commit_guard()
-            os.replace(manifest_staged["current.json"], "current.json", src_dir_fd=document_fd, dst_dir_fd=document_fd)
+
+            def publish_manifest() -> None:
+                os.replace(
+                    manifest_staged["current.json"],
+                    "current.json",
+                    src_dir_fd=document_fd,
+                    dst_dir_fd=document_fd,
+                )
+                self._fsync_fd(document_fd)
+
+            self._commit_mutation(
+                publish_manifest,
+                commit_guard=commit_guard,
+                commit_fence=commit_fence,
+            )
             manifest_published = True
-            self._fsync_fd(document_fd)
         except BaseException:
             self._cleanup_staged(temp_fd if temp_fd is not None else document_fd, staged if temp_fd is not None else {})
             self._cleanup_staged(document_fd, manifest_staged)
@@ -675,6 +777,7 @@ class AgentArtifactStore:
                 document,
                 source,
                 commit_guard=commit_guard,
+                commit_fence=commit_fence,
             )
         except BaseException:
             try:
@@ -683,6 +786,7 @@ class AgentArtifactStore:
                     previous_manifest,
                     expected_generation=generation_name,
                     commit_guard=commit_guard,
+                    commit_fence=commit_fence,
                 )
             except BaseException as restore_error:
                 try:
@@ -717,9 +821,7 @@ class AgentArtifactStore:
         finally:
             os.close(generations_fd)
         try:
-            try:
-                if commit_guard is not None:
-                    commit_guard()
+            def cleanup_obsolete_generations() -> None:
                 current = self._read_json(
                     document_fd,
                     "current.json",
@@ -734,6 +836,14 @@ class AgentArtifactStore:
                 self._cleanup_generation_tree(
                     document_fd, selected_generation
                 )
+                self._fsync_fd(document_fd)
+
+            try:
+                self._commit_mutation(
+                    cleanup_obsolete_generations,
+                    commit_guard=commit_guard,
+                    commit_fence=commit_fence,
+                )
             except BaseException:
                 pass
         finally:
@@ -744,7 +854,8 @@ class AgentArtifactStore:
         document: Document,
         source_bytes: bytes | None = None,
         *,
-        commit_guard: Callable[[], None] | None = None,
+        commit_guard: _CommitGuard | None = None,
+        commit_fence: _CommitFence | None = None,
     ) -> None:
         try:
             with warnings.catch_warnings():
@@ -758,6 +869,8 @@ class AgentArtifactStore:
             raise TypeError("source_bytes must be bytes or None")
         if commit_guard is not None and not callable(commit_guard):
             raise TypeError("commit_guard must be callable or None")
+        if commit_fence is not None and not callable(commit_fence):
+            raise TypeError("commit_fence must be callable or None")
         with self._locked_document_handle(document.doc_id, create=True) as (directory, directory_fd, root_fd):
             assert directory_fd is not None
             self._fsync_fd(root_fd)
@@ -778,6 +891,7 @@ class AgentArtifactStore:
                 document,
                 source,
                 commit_guard=commit_guard,
+                commit_fence=commit_fence,
             )
 
     @staticmethod
@@ -811,7 +925,9 @@ class AgentArtifactStore:
         return value
 
     def load(self, doc_id: str) -> tuple[Document, bytes | None]:
-        with self._locked_document_handle(doc_id, create=False) as (_, directory_fd, _):
+        with self._locked_document_handle(
+            doc_id, create=False, exclusive=False
+        ) as (_, directory_fd, _):
             if directory_fd is None:
                 raise ArtifactNotFound("document artifact does not exist")
             with self._current_generation(directory_fd, doc_id) as (_, generation_fd):
@@ -834,19 +950,42 @@ class AgentArtifactStore:
                 source = None if source_info is None else self._read_bytes(generation_fd, "source.docx", missing_message="source artifact is missing")
                 return document, source
 
+    def _delete_from_handle(
+        self,
+        doc_id: str,
+        directory: Path,
+        directory_fd: int,
+        root_fd: int,
+        active_doc_ids: set[str] | None = None,
+    ) -> bool:
+        if active_doc_ids is not None and doc_id in active_doc_ids:
+            return False
+        identity = os.fstat(directory_fd)
+        current = os.lstat(directory)
+        if not _same_inode(identity, current) or stat.S_ISLNK(current.st_mode):
+            raise UnsafeArtifactPath("artifact directory changed during deletion")
+        self._remove_tree_at(root_fd, doc_id)
+        self._fsync_fd(root_fd)
+        return True
+
     def _delete_locked(self, doc_id: str, active_doc_ids: set[str] | None = None) -> bool:
         if active_doc_ids is not None and doc_id in active_doc_ids:
             return False
-        with self._document_handle(doc_id, create=False) as (directory, directory_fd, root_fd):
+        with self._flocked_document_handle(
+            doc_id,
+            create=False,
+            exclusive=True,
+            lifecycle_exclusive=True,
+        ) as (directory, directory_fd, root_fd):
             if directory_fd is None:
                 return False
-            identity = os.fstat(directory_fd)
-            current = os.lstat(directory)
-            if not _same_inode(identity, current) or stat.S_ISLNK(current.st_mode):
-                raise UnsafeArtifactPath("artifact directory changed during deletion")
-            self._remove_tree_at(root_fd, doc_id)
-            self._fsync_fd(root_fd)
-            return True
+            return self._delete_from_handle(
+                doc_id,
+                directory,
+                directory_fd,
+                root_fd,
+                active_doc_ids,
+            )
 
     def delete(self, doc_id: str) -> bool:
         self._validate_id(doc_id, kind="document")
@@ -892,7 +1031,12 @@ class AgentArtifactStore:
                 continue
             with _DOCUMENT_LOCKS.acquire(doc_id):
                 try:
-                    with self._document_handle(doc_id, create=False) as (directory, directory_fd, _):
+                    with self._flocked_document_handle(
+                        doc_id,
+                        create=False,
+                        exclusive=True,
+                        lifecycle_exclusive=True,
+                    ) as (directory, directory_fd, root_fd):
                         if directory_fd is None or doc_id in active_doc_ids:
                             continue
                         self._cleanup_temps(directory_fd)
@@ -904,12 +1048,16 @@ class AgentArtifactStore:
                             self._cleanup_generation_tree(directory_fd, current)
                         except BaseException:
                             pass
+                        if expired and self._delete_from_handle(
+                            doc_id,
+                            directory,
+                            directory_fd,
+                            root_fd,
+                            active_doc_ids,
+                        ):
+                            deleted.append(doc_id)
                 except UnsafeArtifactPath:
                     continue
-                if doc_id in active_doc_ids:
-                    continue
-                if expired and self._delete_locked(doc_id, active_doc_ids):
-                    deleted.append(doc_id)
         return deleted
 
     @staticmethod
@@ -936,8 +1084,16 @@ class AgentArtifactStore:
         return {"style_prompt": value}
 
     @contextmanager
-    def _runs_handle(self, doc_id: str, *, create: bool) -> Iterator[tuple[Path, int | None, int]]:
-        with self._document_handle(doc_id, create=create) as (directory, directory_fd, root_fd):
+    def _runs_handle(
+        self,
+        doc_id: str,
+        *,
+        create: bool,
+        exclusive: bool,
+    ) -> Iterator[tuple[Path, int | None, int]]:
+        with self._flocked_document_handle(
+            doc_id, create=create, exclusive=exclusive
+        ) as (directory, directory_fd, root_fd):
             if directory_fd is None:
                 yield directory / "runs", None, root_fd
                 return
@@ -955,7 +1111,9 @@ class AgentArtifactStore:
         self._validate_id(run_id, kind="run")
         validated = self._validate_controls(controls)
         with _DOCUMENT_LOCKS.acquire(doc_id):
-            with self._runs_handle(doc_id, create=True) as (runs, runs_fd, _):
+            with self._runs_handle(
+                doc_id, create=True, exclusive=True
+            ) as (runs, runs_fd, _):
                 assert runs_fd is not None
                 self._reject_symlink(runs_fd, f"{run_id}.json", "run controls file cannot be a symlink")
                 name = f"{run_id}.json"
@@ -966,7 +1124,9 @@ class AgentArtifactStore:
         self._validate_id(doc_id, kind="document")
         self._validate_id(run_id, kind="run")
         with _DOCUMENT_LOCKS.acquire(doc_id):
-            with self._runs_handle(doc_id, create=False) as (_, runs_fd, _):
+            with self._runs_handle(
+                doc_id, create=False, exclusive=False
+            ) as (_, runs_fd, _):
                 if runs_fd is None:
                     raise ArtifactNotFound("run controls do not exist")
                 payload = self._read_json(runs_fd, f"{run_id}.json", missing_message="run controls do not exist")

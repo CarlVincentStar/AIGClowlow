@@ -642,6 +642,59 @@ def test_heartbeat_requires_current_live_owner_and_release_matches_owner(tmp_pat
     assert repo.get_run("run-1").lease_owner is None
 
 
+def test_lease_commit_callback_never_runs_after_takeover(tmp_path):
+    now_box = [COMMIT_TIME]
+    repo = setup_repo(tmp_path, clock=lambda: now_box[0])
+    assert repo.acquire_lease("run-1", "worker-a", now_box[0], ttl_seconds=30)
+    now_box[0] += timedelta(seconds=31)
+    assert repo.acquire_lease("run-1", "worker-b", now_box[0], ttl_seconds=30)
+    callback_calls = 0
+
+    def old_manifest_promotion() -> None:
+        nonlocal callback_calls
+        callback_calls += 1
+
+    with pytest.raises(LeaseLost):
+        repo.commit_with_live_lease(
+            "run-1",
+            "worker-a",
+            now_box[0],
+            30,
+            old_manifest_promotion,
+        )
+
+    assert callback_calls == 0
+    assert repo.get_run("run-1").lease_owner == "worker-b"
+
+
+def test_lease_commit_callback_failure_rolls_back_heartbeat_without_path_leak(
+    tmp_path,
+):
+    now_box = [COMMIT_TIME]
+    repo = setup_repo(tmp_path, clock=lambda: now_box[0])
+    assert repo.acquire_lease("run-1", "worker-a", now_box[0], ttl_seconds=30)
+    before = repo.get_run("run-1")
+    now_box[0] += timedelta(seconds=5)
+
+    def failed_manifest_promotion() -> None:
+        raise OSError("/private/artifacts/secret-document/current.json")
+
+    with pytest.raises(RepositoryError) as caught:
+        repo.commit_with_live_lease(
+            "run-1",
+            "worker-a",
+            now_box[0],
+            30,
+            failed_manifest_promotion,
+        )
+
+    assert str(caught.value) == "repository operation failed"
+    assert "secret-document" not in str(caught.value)
+    after = repo.get_run("run-1")
+    assert after.heartbeat_at == before.heartbeat_at
+    assert after.lease_expires_at == before.lease_expires_at
+
+
 def test_get_run_overlays_authoritative_lease_columns(tmp_path):
     repo = setup_repo(tmp_path)
     now = datetime(2026, 8, 23, tzinfo=UTC)

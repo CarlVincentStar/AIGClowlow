@@ -182,6 +182,7 @@ class FailingSaveArtifactStore:
         source_bytes: bytes | None = None,
         *,
         commit_guard: Any = None,
+        commit_fence: Any = None,
     ) -> None:
         raise ArtifactError("private storage detail")
 
@@ -203,12 +204,16 @@ class FailSecondSaveArtifactStore:
         source_bytes: bytes | None = None,
         *,
         commit_guard: Any = None,
+        commit_fence: Any = None,
     ) -> None:
         self.save_calls += 1
         if self.save_calls == 2:
             raise ArtifactError("second save must not be required")
         self.delegate.save(
-            document, source_bytes, commit_guard=commit_guard
+            document,
+            source_bytes,
+            commit_guard=commit_guard,
+            commit_fence=commit_fence,
         )
 
     def load(self, doc_id: str) -> tuple[Document, bytes | None]:
@@ -229,10 +234,14 @@ class PersistThenBecomeUnreadableArtifactStore:
         source_bytes: bytes | None = None,
         *,
         commit_guard: Any = None,
+        commit_fence: Any = None,
     ) -> None:
         self.save_calls += 1
         self.delegate.save(
-            document, source_bytes, commit_guard=commit_guard
+            document,
+            source_bytes,
+            commit_guard=commit_guard,
+            commit_fence=commit_fence,
         )
         raise ArtifactError("commit acknowledgement was lost")
 
@@ -257,12 +266,16 @@ class BlockingSaveArtifactStore:
         source_bytes: bytes | None = None,
         *,
         commit_guard: Any = None,
+        commit_fence: Any = None,
     ) -> None:
         self.entered.set()
         if not self.release.wait(timeout=3):
             raise ArtifactError("test save release timed out")
         self.delegate.save(
-            document, source_bytes, commit_guard=commit_guard
+            document,
+            source_bytes,
+            commit_guard=commit_guard,
+            commit_fence=commit_fence,
         )
 
     def load(self, doc_id: str) -> tuple[Document, bytes | None]:
@@ -285,9 +298,13 @@ class BlockingLoadArtifactStore:
         source_bytes: bytes | None = None,
         *,
         commit_guard: Any = None,
+        commit_fence: Any = None,
     ) -> None:
         self.delegate.save(
-            document, source_bytes, commit_guard=commit_guard
+            document,
+            source_bytes,
+            commit_guard=commit_guard,
+            commit_fence=commit_fence,
         )
 
     def load(self, doc_id: str) -> tuple[Document, bytes | None]:
@@ -313,15 +330,19 @@ class LeaseRaceArtifactStore:
         source_bytes: bytes | None = None,
         *,
         commit_guard: Any = None,
+        commit_fence: Any = None,
     ) -> None:
         self.entered.set()
         if not self.release.wait(timeout=3):
             raise ArtifactError("test save release timed out")
-        if commit_guard is None:
+        if commit_guard is None and commit_fence is None:
             self.delegate.save(document, source_bytes)
         else:
             self.delegate.save(
-                document, source_bytes, commit_guard=commit_guard
+                document,
+                source_bytes,
+                commit_guard=commit_guard,
+                commit_fence=commit_fence,
             )
 
     def load(self, doc_id: str) -> tuple[Document, bytes | None]:
