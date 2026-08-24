@@ -11,6 +11,7 @@ import { HistoryPanel } from "../components/HistoryPanel";
 import { PresetSelector } from "../components/PresetSelector";
 import { StyleControlsPanel } from "../components/StyleControlsPanel";
 import { TermProtectionInput, parseTerms } from "../components/TermProtectionInput";
+import { RadioCardGroup } from "../components/RadioCardGroup";
 import { Badge, Button, Panel, SectionHeader, cx } from "../components/ui";
 import { LANGUAGE_OPTIONS, SEGMENT_TYPE_LABEL, STRENGTH_OPTIONS } from "../api/labels";
 import { parseProtectedIdSet } from "../api/segmentRules";
@@ -26,10 +27,10 @@ import type {
   UploadResponse,
   UsageSnapshot,
 } from "../types";
-import type { RewriteConfig } from "../App";
+import type { ExecutionRef, RewriteConfig } from "../App";
 
 interface Props {
-  onStarted: (upload: UploadResponse, config: RewriteConfig, taskId: string) => void;
+  onStarted: (upload: UploadResponse, config: RewriteConfig, execution: ExecutionRef) => void;
 }
 
 export function UploadPage({ onStarted }: Props) {
@@ -41,6 +42,8 @@ export function UploadPage({ onStarted }: Props) {
   const [styleProfile, setStyleProfile] = useState<StyleProfile>("academic_natural");
   const [changeDensity, setChangeDensity] = useState<ChangeDensity>("balanced");
   const [styleSample, setStyleSample] = useState("");
+  const [goal, setGoal] = useState("在保持事实、引文、数字、术语和论证关系的前提下优化学术表达");
+  const [agentEnabled, setAgentEnabled] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const [upload, setUpload] = useState<UploadResponse | null>(null);
@@ -67,6 +70,9 @@ export function UploadPage({ onStarted }: Props) {
 
   useEffect(() => {
     void loadHistoryUsage();
+    void api.getSettings().then((settings) => setAgentEnabled(settings.agent_runtime_enabled)).catch(() => {
+      setAgentEnabled(false);
+    });
   }, []);
 
   async function handleUpload() {
@@ -124,7 +130,7 @@ export function UploadPage({ onStarted }: Props) {
       const protected_seg_ids = [...protectedIds];
       const protected_terms = parseTerms(termInput);
       const style_sample = styleProfile === "custom" ? styleSample.trim() : "";
-      const { task_id } = await api.rewrite({
+      const request = {
         doc_id: upload.doc_id,
         language,
         strength,
@@ -134,21 +140,24 @@ export function UploadPage({ onStarted }: Props) {
         style_profile: styleProfile,
         change_density: changeDensity,
         style_sample: style_sample || null,
-      });
-      onStarted(
-        upload,
-        {
-          language,
-          strength,
-          protectedSegIds: protected_seg_ids,
-          preset,
-          protectedTerms: protected_terms,
-          styleProfile,
-          changeDensity,
-          styleSampleConfigured: Boolean(style_sample),
-        },
-        task_id,
-      );
+      };
+      const config = {
+        language,
+        strength,
+        protectedSegIds: protected_seg_ids,
+        preset,
+        protectedTerms: protected_terms,
+        styleProfile,
+        changeDensity,
+        styleSampleConfigured: Boolean(style_sample),
+      };
+      if (agentEnabled) {
+        const run = await api.createAgentRun({ ...request, goal: goal.trim().slice(0, 1000) });
+        onStarted(upload, config, { kind: "agent", id: run.run_id });
+      } else {
+        const task = await api.rewrite(request);
+        onStarted(upload, config, { kind: "legacy", id: task.task_id });
+      }
     } catch (e) {
       setError(
         isActiveTaskConflict(e)
@@ -218,32 +227,32 @@ export function UploadPage({ onStarted }: Props) {
             <Panel className="space-y-5">
               <div className="space-y-2">
                 <RailLabel step="第二步">语言</RailLabel>
-                <div className="grid grid-cols-2 gap-2">
-                  {LANGUAGE_OPTIONS.map((opt) => (
-                    <OptionTile
-                      key={opt.value}
-                      selected={language === opt.value}
-                      title={opt.title}
-                      desc={opt.desc}
-                      onClick={() => setLanguage(opt.value)}
-                    />
-                  ))}
-                </div>
+                <RadioCardGroup
+                  legend="语言"
+                  value={language}
+                  onChange={setLanguage}
+                  className="grid grid-cols-2 gap-2"
+                  options={LANGUAGE_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.title,
+                    description: opt.desc,
+                  }))}
+                />
               </div>
 
               <div className="space-y-2">
                 <RailLabel step="第三步">改写强度</RailLabel>
-                <div className="grid grid-cols-1 gap-2">
-                  {STRENGTH_OPTIONS.map((opt) => (
-                    <OptionTile
-                      key={opt.value}
-                      selected={strength === opt.value}
-                      title={opt.title}
-                      desc={opt.desc}
-                      onClick={() => setStrength(opt.value)}
-                    />
-                  ))}
-                </div>
+                <RadioCardGroup
+                  legend="改写强度"
+                  value={strength}
+                  onChange={setStrength}
+                  className="grid grid-cols-1 gap-2"
+                  options={STRENGTH_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.title,
+                    description: opt.desc,
+                  }))}
+                />
               </div>
 
               <div className="space-y-2">
@@ -312,6 +321,19 @@ export function UploadPage({ onStarted }: Props) {
             )}
 
             <Panel className="space-y-3">
+              {agentEnabled && (
+                <label className="block space-y-1.5">
+                  <span className="text-sm font-semibold text-slate-800">任务目标</span>
+                  <textarea
+                    value={goal}
+                    maxLength={1000}
+                    rows={3}
+                    onChange={(e) => setGoal(e.target.value.slice(0, 1000))}
+                    className="w-full rounded-lg border border-slate-300 bg-white p-3 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-4 focus:ring-brand-100"
+                  />
+                  <span className="block text-right text-xs text-slate-400">{goal.length} / 1000</span>
+                </label>
+              )}
               <Button
                 tone="brand"
                 variant="solid"
@@ -351,33 +373,5 @@ function RailLabel({ step, children }: { step: string; children: ReactNode }) {
       <span className="text-xs font-semibold uppercase tracking-wide text-brand-600">{step}</span>
       <span className="text-sm font-semibold text-slate-800">{children}</span>
     </div>
-  );
-}
-
-function OptionTile({
-  selected,
-  title,
-  desc,
-  onClick,
-}: {
-  selected: boolean;
-  title: string;
-  desc: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cx(
-        "rounded-lg border p-3 text-left transition",
-        selected
-          ? "border-brand-300 bg-brand-50 shadow-sm ring-2 ring-brand-100"
-          : "border-slate-200 bg-white hover:border-brand-200 hover:bg-brand-50/30",
-      )}
-    >
-      <div className="text-sm font-medium text-slate-800">{title}</div>
-      <div className="mt-0.5 text-xs leading-5 text-slate-500">{desc}</div>
-    </button>
   );
 }

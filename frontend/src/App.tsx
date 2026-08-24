@@ -1,5 +1,4 @@
-// 应用外壳：用简单状态机驱动 上传页 → 处理页 → 对比视图 三步（MVP 不引入路由库）。
-// 接口契约维护（C-01）：全部后端交互集中在 src/api。
+// 应用外壳：上传 → 智能体/改写处理 → 对比。MVP 不引入路由库。
 
 import { useState } from "react";
 import { USING_MOCK } from "./api";
@@ -7,6 +6,7 @@ import { IntegrityModal, IntegrityNoticeButton } from "./components/IntegrityNot
 import { Badge, cx } from "./components/ui";
 import type {
   ChangeDensity,
+  ExecutionRef,
   Language,
   RewritePreset,
   Strength,
@@ -16,8 +16,11 @@ import type {
 import { UploadPage } from "./pages/UploadPage";
 import { ProcessingPage } from "./pages/ProcessingPage";
 import { ComparePage } from "./pages/ComparePage";
+import { AgentRunPage } from "./pages/AgentRunPage";
 
-type Step = "upload" | "processing" | "compare";
+type Step = "upload" | "agent" | "processing" | "compare";
+
+export type { ExecutionRef };
 
 export interface RewriteConfig {
   language: Language;
@@ -25,7 +28,6 @@ export interface RewriteConfig {
   protectedSegIds: number[];
   preset: RewritePreset;
   protectedTerms: string[];
-  // v1.7 表达风格控制。只保留是否配置了自定义样例的布尔值，绝不跨页面携带 raw style_sample。
   styleProfile: StyleProfile;
   changeDensity: ChangeDensity;
   styleSampleConfigured: boolean;
@@ -42,26 +44,27 @@ const DEFAULT_CONFIG: RewriteConfig = {
   styleSampleConfigured: false,
 };
 
-const STEPS: { key: Step; label: string }[] = [
-  { key: "upload", label: "1 上传与设置" },
-  { key: "processing", label: "2 改写处理" },
-  { key: "compare", label: "3 对比与导出" },
-];
-
 export default function App() {
   const [step, setStep] = useState<Step>("upload");
   const [upload, setUpload] = useState<UploadResponse | null>(null);
   const [config, setConfig] = useState<RewriteConfig | null>(null);
-  const [taskId, setTaskId] = useState<string | null>(null);
+  const [execution, setExecution] = useState<ExecutionRef | null>(null);
 
   function reset() {
     setUpload(null);
     setConfig(null);
-    setTaskId(null);
+    setExecution(null);
     setStep("upload");
   }
 
-  const activeIndex = STEPS.findIndex((item) => item.key === step);
+  const steps: { key: Step; label: string }[] = [
+    { key: "upload", label: "1 上传与设置" },
+    execution?.kind === "agent"
+      ? { key: "agent", label: "2 智能体执行" }
+      : { key: "processing", label: "2 改写处理" },
+    { key: "compare", label: "3 对比与导出" },
+  ];
+  const activeIndex = steps.findIndex((item) => item.key === step);
 
   return (
     <div className="min-h-screen bg-[radial-gradient(circle_at_top_left,#e0f2fe_0,#f6f8fb_34rem)]">
@@ -95,7 +98,7 @@ export default function App() {
 
       <nav className="mx-auto max-w-7xl px-4 pt-6 sm:px-6">
         <ol className="grid gap-2 text-sm sm:grid-cols-3">
-          {STEPS.map((s, index) => {
+          {steps.map((s, index) => {
             const active = step === s.key;
             const completed = activeIndex > index;
             return (
@@ -128,19 +131,27 @@ export default function App() {
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
         {step === "upload" && (
           <UploadPage
-            onStarted={(uploadResp, cfg, task) => {
+            onStarted={(uploadResp, cfg, nextExecution) => {
               setUpload(uploadResp);
               setConfig(cfg);
-              setTaskId(task);
-              setStep("processing");
+              setExecution(nextExecution);
+              setStep(nextExecution.kind === "agent" ? "agent" : "processing");
             }}
           />
         )}
 
-        {step === "processing" && upload && taskId && config && (
+        {step === "agent" && upload && execution?.kind === "agent" && (
+          <AgentRunPage
+            runId={execution.id}
+            onDone={() => setStep("compare")}
+            onCancel={reset}
+          />
+        )}
+
+        {step === "processing" && upload && execution?.kind === "legacy" && config && (
           <ProcessingPage
             upload={upload}
-            taskId={taskId}
+            taskId={execution.id}
             onDone={() => setStep("compare")}
             onCancel={reset}
           />
