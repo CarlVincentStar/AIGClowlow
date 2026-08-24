@@ -241,9 +241,9 @@ Mock 模式与真实后端共享同一套 TypeScript 契约：前端内置 Mock 
 v1.9 受控 Agent 运行时在 `codex/v19-agent-harness`。该分支已提供 `/api/agent/runs` REST/SSE 和前端任务驾驶舱；默认 `AGENT_RUNTIME_ENABLED=false`，未开启时仍走原来的上传 → 改写 → 对比路径。确定性/Mock 证据只证明编排可恢复，不证明改写质量，也不构成任何外部检测效果。
 
 ```bash
-# 启用 agent 运行时后，可用确定性烟测（需另开后端）
-AGENT_RUNTIME_ENABLED=true AGENT_PLANNER=deterministic \
-  backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+# 启用 agent 运行时后，可用确定性烟测（需另开后端；钉死 mock，避免误烧真实 provider）
+REWRITE_PROVIDER=mock AGENT_RUNTIME_ENABLED=true AGENT_PLANNER=deterministic \
+  backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 backend/.venv/bin/python backend/tools/agent_runtime_smoke.py \
   --base-url http://127.0.0.1:8000 \
   --fixture outputs/test-fixtures/light_field_control_ai_generated_v1.docx \

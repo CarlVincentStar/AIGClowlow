@@ -84,3 +84,50 @@ def test_smoke_summary_requires_terminal_replayable_redacted_run(tmp_path):
     assert summary["protected_mutations"] == 0
     assert summary["redaction_failures"] == 0
     assert "detection_rate" not in str(summary).lower()
+
+
+def test_smoke_fails_closed_on_redacted_or_protected_mutations(tmp_path):
+    fixture = tmp_path / "paper.docx"
+    fixture.write_bytes(b"PK\x03\x04dummy")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/settings":
+            return httpx.Response(200, json={"agent_planner": "deterministic", "agent_runtime_enabled": True})
+        if path == "/api/upload":
+            return httpx.Response(200, json={"doc_id": "doc-1"})
+        if path == "/api/result/doc-1":
+            return httpx.Response(
+                200,
+                json={
+                    "language": "zh",
+                    "segments": [{"seg_id": 0, "text": "标题", "protected": True, "rewritten": "被改了"}],
+                },
+            )
+        if path == "/api/agent/runs":
+            return httpx.Response(
+                202,
+                json={"run_id": "run-1", "status": "completed", "open_checkpoint": None},
+            )
+        if path == "/api/agent/runs/run-1/events":
+            return httpx.Response(
+                200,
+                json={"events": [{"sequence": 1, "event_type": "run.created", "payload": {"api_key": "x"}, "redaction_status": "clean"}]},
+            )
+        if path == "/api/agent/runs/run-1":
+            return httpx.Response(200, json={"status": "completed", "open_checkpoint": None})
+        if path == "/api/documents/doc-1" and request.method == "DELETE":
+            return httpx.Response(200, json={"deleted": True})
+        return httpx.Response(404, json={"detail": path})
+
+    try:
+        run_smoke(
+            base_url="http://test",
+            fixture=fixture,
+            output=tmp_path / "summary.json",
+            transport=httpx.MockTransport(handler),
+        )
+    except AssertionError as exc:
+        assert "protected_mutations" in str(exc) or "redaction_failures" in str(exc)
+    else:
+        raise AssertionError("smoke should fail closed")

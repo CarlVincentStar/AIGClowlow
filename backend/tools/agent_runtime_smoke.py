@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +98,7 @@ def run_smoke(
                 terminal = resolve.json()["status"]
                 if terminal in {"completed", "completed_with_errors", "cancelled", "failed"}:
                     break
+            time.sleep(0.25)
 
         if terminal not in {"completed", "completed_with_errors"}:
             raise AssertionError(f"run did not reach a successful terminal state: {terminal}")
@@ -115,9 +117,17 @@ def run_smoke(
                 redaction_failures += 1
         if any(event.get("redaction_status") not in {None, "clean", "redacted"} for event in events):
             redaction_failures += 1
+        sequences = [int(event["sequence"]) for event in events if "sequence" in event]
+        if sequences != sorted(set(sequences)):
+            redaction_failures += 1
 
         deleted = client.delete(f"/api/documents/{doc_id}")
         deleted.raise_for_status()
+
+        if protected_mutations or redaction_failures:
+            raise AssertionError(
+                f"smoke fail-closed: protected_mutations={protected_mutations} redaction_failures={redaction_failures}"
+            )
 
         summary = {
             "planner": planner,
