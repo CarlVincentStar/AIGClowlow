@@ -55,6 +55,7 @@ def _assert_active_task_conflict(response, task_id="active-task-1"):
         "code": "active_task",
         "message": "Document has an active rewrite task.",
         "active_task_id": task_id,
+        "active_kind": "legacy_task",
     }
 
 
@@ -236,3 +237,36 @@ def test_active_task_on_one_doc_does_not_block_another_doc(monkeypatch):
         json={"doc_id": doc_b, "language": "zh", "strength": "standard", "protected_seg_ids": []},
     )
     assert allowed.status_code == 200
+
+
+def test_active_agent_run_blocks_document_writes_and_exports(monkeypatch):
+    from app.agent.dependencies import get_agent_repository
+    from app.agent.domain import AgentRunSnapshot
+
+    monkeypatch.setenv("REWRITE_PROVIDER", "mock")
+    client = TestClient(app)
+    doc_id = _upload(client)["doc_id"]
+    get_agent_repository().create_run(
+        AgentRunSnapshot(
+            run_id="active-agent-1",
+            doc_id=doc_id,
+            goal="block mutations",
+            status="executing",
+            constraints={
+                "language": "zh",
+                "strength": "standard",
+                "authorized_editable_ids": [0],
+            },
+            budget={"max_provider_calls": 3},
+            planner="deterministic",
+        )
+    )
+
+    blocked = client.post(
+        "/api/rewrite",
+        json={"doc_id": doc_id, "language": "zh", "strength": "standard", "protected_seg_ids": []},
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["active_kind"] == "agent_run"
+    assert blocked.json()["detail"]["active_task_id"] == "active-agent-1"
+    assert client.get(f"/api/result/{doc_id}").status_code == 200

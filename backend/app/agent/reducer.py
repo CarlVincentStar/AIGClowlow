@@ -185,6 +185,9 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         result.status = "paused"
         result.usage.planner_calls += _planner_call_count(payload)
         result.pause_requested = False
+        reason = _safe_reason(event)
+        if reason == "service_restart":
+            result.terminal_reason = reason
     elif event_type == "run.resumed":
         result.status = "awaiting_human" if result.open_checkpoint is not None else "planning"
         result.pause_requested = False

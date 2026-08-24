@@ -22,12 +22,19 @@ CORE_JSON_ENDPOINTS = [
     ("/api/segments/{doc_id}/retry-batch", "post"),
     ("/api/history", "get"),
     ("/api/usage", "get"),
+    ("/api/agent/runs", "post"),
+    ("/api/agent/runs/{run_id}", "get"),
+    ("/api/agent/runs/{run_id}/events", "get"),
+    ("/api/agent/runs/{run_id}/pause", "post"),
+    ("/api/agent/runs/{run_id}/resume", "post"),
+    ("/api/agent/runs/{run_id}/cancel", "post"),
+    ("/api/agent/runs/{run_id}/checkpoints/{checkpoint_id}/resolve", "post"),
 ]
 
 
 def _success_schema(spec, path, method):
     responses = spec["paths"][path][method]["responses"]
-    ok = responses.get("200") or responses.get("201")
+    ok = responses.get("200") or responses.get("201") or responses.get("202")
     assert ok is not None, f"{method.upper()} {path} has no 2xx response"
     return ok["content"]["application/json"]["schema"]
 

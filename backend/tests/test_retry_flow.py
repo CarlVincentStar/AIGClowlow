@@ -444,6 +444,7 @@ def test_queued_retry_invalidates_old_acceptance_and_blocks_every_write_until_ne
         "code": "active_task",
         "message": "Document has an active rewrite task.",
         "active_task_id": task_id,
+        "active_kind": "legacy_task",
     }
     for method, path, body in blocked_requests:
         response = client.request(method, path, json=body)

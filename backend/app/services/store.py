@@ -11,6 +11,7 @@ TASKS: dict[str, dict] = {}
 # styles, formulas, images, headers/footers, and table formatting).
 DOCUMENT_SOURCES: dict[str, bytes] = {}
 _DOCUMENT_DELETE_HOOKS: list[Callable[[str], None]] = []
+_ACTIVE_AGENT_RUN_LOOKUP: Callable[[str], str | None] | None = None
 
 
 class DocumentDeleteHookError(Exception):
@@ -104,6 +105,19 @@ def clear_document_delete_hooks() -> None:
     _DOCUMENT_DELETE_HOOKS.clear()
 
 
+def register_active_agent_lookup(lookup: Callable[[str], str | None]) -> None:
+    """Register the agent-runtime lookup used by the shared active-work guard."""
+    global _ACTIVE_AGENT_RUN_LOOKUP
+    if not callable(lookup):
+        raise TypeError("active agent lookup must be callable")
+    _ACTIVE_AGENT_RUN_LOOKUP = lookup
+
+
+def clear_active_agent_lookup() -> None:
+    global _ACTIVE_AGENT_RUN_LOOKUP
+    _ACTIVE_AGENT_RUN_LOOKUP = None
+
+
 def clear_store() -> None:
     """Clear all in-memory persistence collections (used by test isolation)."""
     DOCUMENTS.clear()
@@ -133,6 +147,21 @@ def document_expires_at(doc_id: str, retention_hours: int) -> datetime | None:
     if terminal_finished_at:
         anchor = datetime.fromtimestamp(max(terminal_finished_at), tz=timezone.utc)
     return anchor + timedelta(hours=max(int(retention_hours), 0))
+
+
+def get_active_work_for_document(doc_id: str) -> tuple[str, str] | None:
+    """Return ``(kind, id)`` for an active legacy task or agent run."""
+    task_id = get_active_task_for_document(doc_id)
+    if task_id is not None:
+        return "legacy_task", task_id
+    lookup = _ACTIVE_AGENT_RUN_LOOKUP
+    if lookup is None:
+        from app.agent.dependencies import get_agent_repository
+
+        run = get_agent_repository().find_active_run_for_document(doc_id)
+        return ("agent_run", run.run_id) if run is not None else None
+    run_id = lookup(doc_id)
+    return ("agent_run", run_id) if run_id else None
 
 
 def get_active_task_for_document(doc_id: str) -> str | None:

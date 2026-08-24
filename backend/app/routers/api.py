@@ -40,6 +40,7 @@ from app.services.store import (
     delete_task,
     delete_document_and_tasks,
     get_active_task_for_document,
+    get_active_work_for_document,
     get_document,
     get_source_bytes,
     get_task,
@@ -107,6 +108,10 @@ class SettingsResponse(BaseModel):
     rewrite_api_key_configured: bool
     rewrite_model: str
     rewrite_quality_check: bool
+    agent_runtime_enabled: bool = False
+    agent_planner: str = "deterministic"
+    agent_planner_model: str = ""
+    agent_planner_api_key_configured: bool = False
 
 
 class SettingsTestRequest(BaseModel):
@@ -595,14 +600,16 @@ def _ensure_no_active_task(doc_id: str) -> None:
     user's last action. Every guarded endpoint returns the same structured 409
     so clients can branch on ``code`` without parsing English prose.
     """
-    active_id = get_active_task_for_document(doc_id)
-    if active_id is not None:
+    active = get_active_work_for_document(doc_id)
+    if active is not None:
+        kind, active_id = active
         raise HTTPException(
             status_code=409,
             detail={
                 "code": "active_task",
                 "message": "Document has an active rewrite task.",
                 "active_task_id": active_id,
+                "active_kind": kind,
             },
         )
 
@@ -738,4 +745,8 @@ def _settings_response(settings) -> SettingsResponse:
         rewrite_api_key_configured=bool(settings.rewrite_api_key),
         rewrite_model=settings.rewrite_model,
         rewrite_quality_check=settings.rewrite_quality_check,
+        agent_runtime_enabled=bool(settings.agent_runtime_enabled),
+        agent_planner=settings.agent_planner,
+        agent_planner_model=settings.agent_planner_model,
+        agent_planner_api_key_configured=bool(settings.agent_planner_api_key),
     )

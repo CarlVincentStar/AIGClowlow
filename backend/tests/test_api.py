@@ -578,13 +578,16 @@ def test_runtime_api_settings_are_configurable_and_redacted():
     )
 
     assert update.status_code == 200
-    assert update.json() == {
-        "rewrite_provider": "provider_a",
-        "rewrite_api_base_url": "https://vendor.example/api",
-        "rewrite_api_key_configured": True,
-        "rewrite_model": "deepseek-chat",
-        "rewrite_quality_check": True,
-    }
+    data = update.json()
+    assert data["rewrite_provider"] == "provider_a"
+    assert data["rewrite_api_base_url"] == "https://vendor.example/api"
+    assert data["rewrite_api_key_configured"] is True
+    assert data["rewrite_model"] == "deepseek-chat"
+    assert data["rewrite_quality_check"] is True
+    assert data["agent_runtime_enabled"] is False
+    assert "rewrite_api_key" not in data
+    assert "agent_planner_api_key" not in data
+    assert "secret-key" not in update.text
 
     current = client.get("/api/settings")
     assert current.status_code == 200
@@ -748,6 +751,7 @@ def test_delete_document_rejects_active_tasks(monkeypatch):
         "code": "active_task",
         "message": "Document has an active rewrite task.",
         "active_task_id": active_task_id,
+        "active_kind": "legacy_task",
     }
     # Document and task must still exist after a rejected delete.
     assert client.get(f"/api/result/{doc_id}").status_code == 200

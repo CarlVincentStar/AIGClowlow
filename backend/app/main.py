@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.routers.api import router as api_router
+from app.routers.agent import router as agent_router
 from app.services.cleanup import cleanup_expired_items
 
 
@@ -25,6 +26,11 @@ async def _retention_cleanup_loop(interval_seconds: float) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.agent.dependencies import bind_agent_runtime_hooks, recover_stale_agent_runs
+
+    get_settings()
+    bind_agent_runtime_hooks()
+    recover_stale_agent_runs()
     interval = max(1, get_settings().cleanup_interval_seconds)
     task = asyncio.create_task(_retention_cleanup_loop(interval))
     try:
@@ -51,6 +57,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router)
+app.include_router(agent_router)
 
 
 @app.get("/health")
