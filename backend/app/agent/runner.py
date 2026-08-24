@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -34,6 +35,9 @@ from .repository import (
     AgentRepository,
     ConcurrentUpdate,
     LeaseLost,
+    PlannerReservationBudgetExhausted,
+    PlannerReservationCancelled,
+    PlannerReservationRejected,
     ProviderReservationBudgetExhausted,
     ProviderReservationCancelled,
     ProviderReservationRejected,
@@ -270,6 +274,8 @@ class AgentRunner:
         evidence_refs: tuple[str, ...] = (),
         idempotency_key: str | None = None,
         tool_outcome: bool = False,
+        planner_outcome: bool = False,
+        run_terminal: bool = False,
     ) -> AgentRunSnapshot:
         event = self._event(
             run,
@@ -281,8 +287,18 @@ class AgentRunner:
             idempotency_key=idempotency_key,
         )
         now = self._now()
+        if sum((tool_outcome, planner_outcome, run_terminal)) > 1:
+            raise ValueError("event can finalize only one reservation boundary")
         if tool_outcome:
             result = self.repository.append_tool_outcome_guarded(
+                event, run.version, owner, now
+            )
+        elif planner_outcome:
+            result = self.repository.append_planner_outcome_guarded(
+                event, run.version, owner, now
+            )
+        elif run_terminal:
+            result = self.repository.append_run_terminal_guarded(
                 event, run.version, owner, now
             )
         else:
@@ -462,6 +478,7 @@ class AgentRunner:
         allowed_resolutions: tuple[str, ...],
         details: dict[str, Any] | None = None,
         planner_calls: int = 0,
+        planner_outcome: bool = False,
     ) -> AgentRunSnapshot:
         if not allowed_resolutions or not set(allowed_resolutions).issubset(
             CHECKPOINT_RESOLUTIONS
@@ -483,6 +500,7 @@ class AgentRunner:
             event_type="checkpoint.requested",
             summary="Human checkpoint requested.",
             payload=payload,
+            planner_outcome=planner_outcome,
         )
 
     def _request_budget_checkpoint(
@@ -577,43 +595,76 @@ class AgentRunner:
         owner: str,
         operation: Awaitable[_AwaitedResult],
     ) -> _AwaitedResult:
-        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        stop = threading.Event()
+        lease_lost = asyncio.Event()
+        heartbeat_errors: list[BaseException] = []
 
-        async def monitor() -> None:
-            while True:
+        def monitor() -> None:
+            while not stop.wait(self._lease_heartbeat_interval):
                 try:
-                    await asyncio.wait_for(
-                        stop.wait(), timeout=self._lease_heartbeat_interval
-                    )
-                    return
-                except TimeoutError:
                     self._heartbeat(run_id, owner)
+                except BaseException as exc:
+                    heartbeat_errors.append(exc)
+                    try:
+                        loop.call_soon_threadsafe(lease_lost.set)
+                    except RuntimeError:
+                        pass
+                    return
 
-        tool_task = asyncio.create_task(operation)
-        heartbeat_task = asyncio.create_task(monitor())
+        operation_task = asyncio.create_task(operation)
+        lease_lost_task = asyncio.create_task(lease_lost.wait())
+        heartbeat_thread = threading.Thread(
+            target=monitor,
+            name=f"agent-heartbeat-{run_id}",
+            daemon=True,
+        )
+        heartbeat_thread.start()
         try:
             while True:
                 done, _ = await asyncio.wait(
-                    {tool_task, heartbeat_task},
+                    {operation_task, lease_lost_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                if heartbeat_task in done:
-                    error = heartbeat_task.exception()
-                    if error is not None:
-                        tool_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await tool_task
-                        raise error
-                if tool_task in done:
-                    return await tool_task
+                if lease_lost_task in done and heartbeat_errors:
+                    operation_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await operation_task
+                    raise heartbeat_errors[0]
+                if operation_task in done:
+                    return await operation_task
         finally:
-            stop.set()
-            if not tool_task.done():
-                tool_task.cancel()
+            if not operation_task.done():
+                operation_task.cancel()
                 with suppress(asyncio.CancelledError):
-                    await tool_task
-            if not heartbeat_task.done():
-                await heartbeat_task
+                    await operation_task
+            stop.set()
+            lease_lost_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await lease_lost_task
+            heartbeat_thread.join(timeout=6)
+
+    async def _execute_sync_with_lease_heartbeat(
+        self,
+        run_id: str,
+        owner: str,
+        operation: Callable[[], _AwaitedResult],
+    ) -> _AwaitedResult:
+        async def wait_for_sync_completion() -> _AwaitedResult:
+            sync_task = asyncio.create_task(asyncio.to_thread(operation))
+            try:
+                return await asyncio.shield(sync_task)
+            except asyncio.CancelledError:
+                # asyncio cancellation cannot stop the worker thread.  Keep
+                # the lease heartbeat alive and wait until the write/load has
+                # reached a definite boundary before propagating cancellation.
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(sync_task)
+                raise
+
+        return await self._execute_with_lease_heartbeat(
+            run_id, owner, wait_for_sync_completion()
+        )
 
     def _append_tool_outcome_with_retry(
         self,
@@ -682,9 +733,15 @@ class AgentRunner:
             },
             idempotency_key=key,
         )
-        document = self._document_or_restore(run)
-        source_bytes = self._canonical_source_bytes(run)
-        style_prompt = self._style_prompt(run)
+        document = await self._execute_sync_with_lease_heartbeat(
+            run.run_id, owner, lambda: self._document_or_restore(run)
+        )
+        source_bytes = await self._execute_sync_with_lease_heartbeat(
+            run.run_id, owner, lambda: self._canonical_source_bytes(run)
+        )
+        style_prompt = await self._execute_sync_with_lease_heartbeat(
+            run.run_id, owner, lambda: self._style_prompt(run)
+        )
         before_observations = self._observations(run.run_id)
         artifact_boundary = _ArtifactPersistenceBoundary(
             self.artifact_store,
@@ -724,7 +781,11 @@ class AgentRunner:
             # the last durable generation so a later recovery cannot observe
             # uncommitted mutations.
             with suppress(Exception):
-                self._restore_artifact_snapshot(run)
+                await self._execute_sync_with_lease_heartbeat(
+                    run.run_id,
+                    owner,
+                    lambda: self._restore_artifact_snapshot(run),
+                )
             raise
 
         # No tool outcome becomes durable until the exact document and frozen
@@ -734,9 +795,18 @@ class AgentRunner:
         # establish the same boundary here.
         if not artifact_boundary.proves(document):
             try:
-                artifact_boundary.save(document)
+                await self._execute_sync_with_lease_heartbeat(
+                    run.run_id,
+                    owner,
+                    lambda: artifact_boundary.save(document),
+                )
             except Exception:
-                if not artifact_boundary.verifies_recoverable(document):
+                recoverable = await self._execute_sync_with_lease_heartbeat(
+                    run.run_id,
+                    owner,
+                    lambda: artifact_boundary.verifies_recoverable(document),
+                )
+                if not recoverable:
                     # Storage may have committed a different mutation before
                     # losing its acknowledgement.  Without an exact recovery
                     # proof, recording a tool outcome would be false.
@@ -876,27 +946,45 @@ class AgentRunner:
         return current
 
     def _pause_at_boundary(
-        self, run: AgentRunSnapshot, owner: str, *, step_id: str
+        self,
+        run: AgentRunSnapshot,
+        owner: str,
+        *,
+        step_id: str,
+        planner_calls: int = 0,
     ) -> AgentRunSnapshot:
+        payload: dict[str, Any] = {"reason": "pause_requested"}
+        if planner_calls:
+            payload["planner_calls"] = planner_calls
         return self._append_guarded(
             run,
             owner,
             step_id=step_id,
             event_type="run.paused",
             summary="Run paused at a safe boundary.",
-            payload={"reason": "pause_requested"},
+            payload=payload,
+            planner_outcome=planner_calls > 0,
         )
 
     def _cancel_at_boundary(
-        self, run: AgentRunSnapshot, owner: str, *, step_id: str
+        self,
+        run: AgentRunSnapshot,
+        owner: str,
+        *,
+        step_id: str,
+        planner_calls: int = 0,
     ) -> AgentRunSnapshot:
+        payload: dict[str, Any] = {"reason": "cancel_requested"}
+        if planner_calls:
+            payload["planner_calls"] = planner_calls
         return self._append_guarded(
             run,
             owner,
             step_id=step_id,
             event_type="run.cancelled",
             summary="Run cancelled.",
-            payload={"reason": "cancel_requested"},
+            payload=payload,
+            planner_outcome=planner_calls > 0,
         )
 
     def _fail_run(
@@ -912,13 +1000,25 @@ class AgentRunner:
             if current.status in TERMINAL_STATUSES:
                 return current
             try:
+                provider_calls = self.repository.count_provider_call_reservations(
+                    current.run_id, pending_only=True
+                )
+                planner_calls = self.repository.count_planner_call_reservations(
+                    current.run_id, pending_only=True
+                )
                 return self._append_guarded(
                     current,
                     owner,
                     step_id=step_id or f"fatal-{current.last_sequence + 1}",
                     event_type="run.failed",
                     summary="Run failed safely.",
-                    payload={"reason": code, "code": code},
+                    payload={
+                        "reason": code,
+                        "code": code,
+                        "provider_calls": provider_calls,
+                        "planner_calls": planner_calls,
+                    },
+                    run_terminal=True,
                 )
             except ConcurrentUpdate:
                 reloaded = self.repository.get_run(current.run_id)
@@ -952,6 +1052,14 @@ class AgentRunner:
             else run.current_step_id or f"recovery-{run.last_sequence + 1}"
         )
         if started is not None:
+            # A synthetic outcome is truthful only when the exact canonical
+            # document and source package can first be restored.  Missing or
+            # corrupt artifacts go directly to the stable fatal path.
+            await self._execute_sync_with_lease_heartbeat(
+                run.run_id,
+                owner,
+                lambda: self._restore_artifact_snapshot(run),
+            )
             pending = self.repository.count_provider_call_reservations(
                 run.run_id, step_id=step_id, pending_only=True
             )
@@ -1067,11 +1175,15 @@ class AgentRunner:
             kind="final_review",
             reason="The bounded run is ready for manual segment review.",
             allowed_resolutions=("enter_manual_review",),
-            details=self._segment_state_counts(run),
+            details=await self._segment_state_counts(run, owner),
         )
 
-    def _segment_state_counts(self, run: AgentRunSnapshot) -> dict[str, int]:
-        document = self._document_or_restore(run)
+    async def _segment_state_counts(
+        self, run: AgentRunSnapshot, owner: str
+    ) -> dict[str, int]:
+        document = await self._execute_sync_with_lease_heartbeat(
+            run.run_id, owner, lambda: self._document_or_restore(run)
+        )
         authorized = set(run.constraints.authorized_editable_ids)
         counts = {"done": 0, "failed": 0, "pending": 0, "skipped": 0}
         for segment in document.segments:
@@ -1160,6 +1272,44 @@ class AgentRunner:
             "scope_unchanged": True,
         }
 
+    def _recover_pending_planner(
+        self,
+        run: AgentRunSnapshot,
+        owner: str,
+        *,
+        step_id: str,
+    ) -> AgentRunSnapshot:
+        pending = self.repository.count_planner_call_reservations(
+            run.run_id, step_id=step_id, pending_only=True
+        )
+        if pending not in {1, 2}:
+            raise RepositoryError("planner reservation count is inconsistent")
+        if run.cancel_requested:
+            return self._cancel_at_boundary(
+                run,
+                owner,
+                step_id=step_id,
+                planner_calls=pending,
+            )
+        if run.pause_requested:
+            return self._pause_at_boundary(
+                run,
+                owner,
+                step_id=step_id,
+                planner_calls=pending,
+            )
+        return self._request_checkpoint(
+            run,
+            owner,
+            step_id=step_id,
+            kind="interrupted_planner_call",
+            reason="An interrupted planner call cannot be safely replayed.",
+            allowed_resolutions=("end_run_for_manual_review",),
+            details={"planner_calls_reserved": pending},
+            planner_calls=pending,
+            planner_outcome=True,
+        )
+
     async def _plan_and_execute(
         self, run: AgentRunSnapshot, owner: str
     ) -> AgentRunSnapshot:
@@ -1176,6 +1326,35 @@ class AgentRunner:
             facts=facts,
             recent_events=self._recent_events(run.run_id),
         )
+        try:
+            self.repository.reserve_planner_call(
+                run.run_id,
+                owner,
+                step_id,
+                f"planner-{uuid.uuid4().hex}",
+                "initial",
+                self._now(),
+            )
+        except PlannerReservationBudgetExhausted:
+            return self._request_budget_checkpoint(
+                run,
+                owner,
+                step_id=step_id,
+                code="planner_budget_exhausted",
+            )
+        except (PlannerReservationCancelled, PlannerReservationRejected):
+            current = self.repository.get_run(run.run_id)
+            if current is None:
+                raise RunNotFound(run.run_id)
+            if current.cancel_requested:
+                return self._cancel_at_boundary(
+                    current, owner, step_id=step_id
+                )
+            if current.pause_requested:
+                return self._pause_at_boundary(
+                    current, owner, step_id=step_id
+                )
+            raise
         planner_calls = 1
         try:
             decision = await self._execute_with_lease_heartbeat(
@@ -1184,7 +1363,16 @@ class AgentRunner:
                 self._propose_validated(context),
             )
         except PlannerOutputError:
-            if run.usage.planner_calls + 1 >= run.budget.max_planner_calls:
+            try:
+                self.repository.reserve_planner_call(
+                    run.run_id,
+                    owner,
+                    step_id,
+                    f"planner-{uuid.uuid4().hex}",
+                    "repair",
+                    self._now(),
+                )
+            except PlannerReservationBudgetExhausted:
                 return self._request_checkpoint(
                     run,
                     owner,
@@ -1194,6 +1382,14 @@ class AgentRunner:
                     allowed_resolutions=("end_run_for_manual_review",),
                     details={"repair_attempted": False},
                     planner_calls=1,
+                    planner_outcome=True,
+                )
+            except (PlannerReservationCancelled, PlannerReservationRejected):
+                current = self.repository.get_run(run.run_id)
+                if current is None:
+                    raise RunNotFound(run.run_id)
+                return self._recover_pending_planner(
+                    current, owner, step_id=step_id
                 )
             planner_calls = 2
             repair_context = PlannerContext(
@@ -1218,6 +1414,7 @@ class AgentRunner:
                     allowed_resolutions=("end_run_for_manual_review",),
                     details={"repair_attempted": True},
                     planner_calls=2,
+                    planner_outcome=True,
                 )
         run = self._append_guarded(
             run,
@@ -1230,6 +1427,7 @@ class AgentRunner:
                 "planner_calls": planner_calls,
                 "repaired": planner_calls == 2,
             },
+            planner_outcome=True,
         )
         key = self._tool_idempotency_key(run.run_id, step_id)
         policy_result = self.policy.evaluate(
@@ -1303,6 +1501,15 @@ class AgentRunner:
                 raise RunNotFound(run_id)
             if run.status in TERMINAL_STATUSES:
                 return run
+            pending_planner_step = self.repository.get_pending_planner_step(
+                run.run_id
+            )
+            if pending_planner_step is not None:
+                return self._recover_pending_planner(
+                    run,
+                    owner,
+                    step_id=pending_planner_step,
+                )
             step_id = run.current_step_id or f"control-{run.last_sequence + 1}"
             if run.status == "executing":
                 events = self.repository.list_events(run.run_id, limit=1000)
@@ -1344,8 +1551,12 @@ class AgentRunner:
 
             # Artifact recovery and controls are mandatory before a planner is
             # allowed to make a document-affecting proposal.
-            self._document_or_restore(run)
-            self._style_prompt(run)
+            await self._execute_sync_with_lease_heartbeat(
+                run.run_id, owner, lambda: self._document_or_restore(run)
+            )
+            await self._execute_sync_with_lease_heartbeat(
+                run.run_id, owner, lambda: self._style_prompt(run)
+            )
             return await self._plan_and_execute(run, owner)
         except (DocumentUnavailable, ArtifactError):
             current = self.repository.get_run(run_id)
@@ -1394,7 +1605,22 @@ class AgentRunner:
         try:
             await self._advance_owned(run_id, owner)
         finally:
-            self.repository.release_lease(run_id, owner)
+            try:
+                self.repository.release_lease(run_id, owner)
+            except RepositoryError:
+                # Do not retry release recursively: ownership remains fenced
+                # by its TTL.  If the repository is writable again, record a
+                # stable terminal classification while the old lease is live.
+                try:
+                    current = self.repository.get_run(run_id)
+                    if current is not None and current.status not in TERMINAL_STATUSES:
+                        self._fail_run(
+                            current,
+                            owner,
+                            code="lease_release_failed",
+                        )
+                except (RepositoryError, RunnerError):
+                    pass
         authoritative = self.repository.get_run(run_id)
         if authoritative is None:
             raise RunNotFound(run_id)

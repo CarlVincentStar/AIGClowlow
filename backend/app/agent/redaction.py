@@ -65,7 +65,8 @@ _CREDENTIAL_HEADER_LINE = re.compile(
     r"[^\r\n]*"
 )
 _TEXT_CREDENTIAL_KEY = (
-    rf"(?:api[\s_.-]*key|{_CREDENTIAL_HEADER_NAME}|auth|token|secret|"
+    rf"(?:access[\s_.-]*token|x[\s_.-]*api[\s_.-]*key|"
+    rf"api[\s_.-]*key|{_CREDENTIAL_HEADER_NAME}|auth|token|secret|"
     r"password|credentials?)"
 )
 _TEXT_CREDENTIAL_VALUE = (
@@ -128,10 +129,11 @@ def _sensitive_key(key: Any) -> bool:
 def _safe_key(key: Any) -> tuple[str, bool]:
     if not isinstance(key, str):
         return f"<{type(key).__name__}>", True
-    if len(key) <= 500:
-        return key, False
-    digest = sha256(key.encode("utf-8")).hexdigest()[:16]
-    return f"{key[:483]}~{digest}", True
+    sanitized, changed = _redact_credential_text(key)
+    if len(sanitized) <= 500:
+        return sanitized, changed
+    digest = sha256(sanitized.encode("utf-8")).hexdigest()[:16]
+    return f"{sanitized[:483]}~{digest}", True
 
 
 def _unique_key(key: str, existing: Mapping[str, Any]) -> tuple[str, bool]:

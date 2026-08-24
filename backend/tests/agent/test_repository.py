@@ -103,6 +103,7 @@ def test_initialize_creates_exact_schema_foreign_keys_and_wal(tmp_path):
             "agent_events",
             "agent_checkpoints",
             "agent_provider_call_reservations",
+            "agent_planner_call_reservations",
         } <= tables
         indexes = {row[1] for row in connection.execute("pragma index_list(agent_runs)")}
         assert "idx_agent_runs_doc_status" in indexes
@@ -115,13 +116,44 @@ def test_initialize_creates_exact_schema_foreign_keys_and_wal(tmp_path):
             )
         }
         assert "idx_agent_provider_calls_run_step" in provider_indexes
+        planner_indexes = {
+            row[1]
+            for row in connection.execute(
+                "pragma index_list(agent_planner_call_reservations)"
+            )
+        }
+        assert "idx_agent_planner_calls_run_step" in planner_indexes
+        assert "idx_agent_planner_calls_run_step_phase" in planner_indexes
         assert connection.execute("pragma foreign_key_list(agent_events)").fetchone()[2] == "agent_runs"
         assert connection.execute(
             "pragma foreign_key_list(agent_provider_call_reservations)"
         ).fetchone()[2] == "agent_runs"
+        assert connection.execute(
+            "pragma foreign_key_list(agent_planner_call_reservations)"
+        ).fetchone()[2] == "agent_runs"
         assert connection.execute("pragma journal_mode").fetchone()[0].lower() == "wal"
         run_columns = [row[1] for row in connection.execute("pragma table_info(agent_runs)")]
         assert run_columns == ["run_id", "doc_id", "status", "version", "last_sequence", "snapshot_json", "created_at", "updated_at", "lease_owner", "lease_expires_at", "heartbeat_at"]
+
+
+def test_run_terminal_reservation_reconciliation_requires_exact_integer_counts(
+    tmp_path,
+):
+    repo = setup_repo(tmp_path)
+    assert repo.acquire_lease("run-1", "worker-a", COMMIT_TIME, ttl_seconds=30)
+
+    with pytest.raises(RepositoryError):
+        repo.append_run_terminal_guarded(
+            event(
+                event_type="run.failed",
+                payload={"provider_calls": False, "planner_calls": False},
+            ),
+            expected_version=0,
+            owner="worker-a",
+            now=COMMIT_TIME,
+        )
+
+    assert repo.list_events("run-1") == []
 
 
 def test_create_run_duplicate_is_stable_and_non_leaking(tmp_path):
@@ -338,6 +370,47 @@ def test_textual_scalar_credentials_stop_at_comma_and_semicolon_boundaries(tmp_p
     assert "semicolon-secret" not in summary
     assert "keep comma explanation" in summary
     assert "keep semicolon explanation" in summary
+
+
+def test_jsonish_aliases_and_credential_shaped_mapping_keys_are_redacted(tmp_path):
+    repo = setup_repo(tmp_path)
+    secrets = {
+        "access-token-secret",
+        "x-api-key-secret",
+        "encoded-key-secret",
+        "encoded-credential-secret",
+    }
+    repo.append_event(
+        event(
+            payload={
+                "reason_summary": (
+                    '{"access-token":"access-token-secret",'
+                    '"x-api-key":"x-api-key-secret"}'
+                ),
+                "nested": {
+                    "api_key=encoded-key-secret": "bounded value",
+                    "credential: encoded-credential-secret": "bounded value",
+                    "ordinary_key": "ordinary value",
+                },
+                "token_count": 9,
+                "raw_count": 3,
+                "style_sample_configured": True,
+            }
+        ),
+        expected_version=0,
+    )
+
+    stored = repo.list_events("run-1")[0]
+    serialized = json.dumps(stored.model_dump(mode="json"), ensure_ascii=False)
+    assert stored.redaction_status == "redacted"
+    assert not any(secret in serialized for secret in secrets)
+    assert stored.payload["nested"]["ordinary_key"] == "ordinary value"
+    assert stored.payload["token_count"] == 9
+    assert stored.payload["raw_count"] == 3
+    assert stored.payload["style_sample_configured"] is True
+    with sqlite3.connect(tmp_path / "agent.sqlite3") as connection:
+        raw = connection.execute("select event_json from agent_events").fetchone()[0]
+    assert not any(secret in raw for secret in secrets)
 
 
 def test_public_repository_method_wraps_sqlite_failure_without_storage_details(

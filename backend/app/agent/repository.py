@@ -56,6 +56,18 @@ class ProviderReservationCancelled(ProviderReservationRejected):
     """Cancellation was observed at the durable pre-call boundary."""
 
 
+class PlannerReservationRejected(RepositoryError):
+    """A planner call failed the durable pre-call authority gate."""
+
+
+class PlannerReservationBudgetExhausted(PlannerReservationRejected):
+    """No durable planner-call allowance remains."""
+
+
+class PlannerReservationCancelled(PlannerReservationRejected):
+    """Cancellation was observed at the durable planner-call boundary."""
+
+
 _TERMINAL = {"completed", "completed_with_errors", "cancelled", "failed"}
 _MAX_TTL_SECONDS = 7 * 24 * 60 * 60
 _MAX_OWNER_LENGTH = 128
@@ -172,6 +184,20 @@ class AgentRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_provider_calls_run_step
                   ON agent_provider_call_reservations(run_id, step_id, status);
+                CREATE TABLE IF NOT EXISTS agent_planner_call_reservations (
+                  reservation_id TEXT PRIMARY KEY,
+                  run_id TEXT NOT NULL REFERENCES agent_runs(run_id) ON DELETE CASCADE,
+                  step_id TEXT NOT NULL,
+                  phase TEXT NOT NULL CHECK(phase IN ('initial', 'repair')),
+                  lease_owner TEXT NOT NULL,
+                  status TEXT NOT NULL CHECK(status IN ('pending', 'committed')),
+                  reserved_at TEXT NOT NULL,
+                  committed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_planner_calls_run_step
+                  ON agent_planner_call_reservations(run_id, step_id, status);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_planner_calls_run_step_phase
+                  ON agent_planner_call_reservations(run_id, step_id, phase);
                 """
             )
             connection.commit()
@@ -314,6 +340,42 @@ class AgentRepository:
             finalize_provider_reservations=True,
         )
 
+    def append_planner_outcome_guarded(
+        self,
+        event: AgentEvent,
+        expected_version: int,
+        owner: str,
+        now: datetime,
+    ) -> AgentRunSnapshot:
+        """Commit a planner outcome and its durable attempts atomically."""
+
+        owner, now, _ = self._lease_args(owner, now, 1)
+        return self._append_event(
+            event,
+            expected_version,
+            lease_owner=owner,
+            lease_now=now,
+            finalize_planner_reservations=True,
+        )
+
+    def append_run_terminal_guarded(
+        self,
+        event: AgentEvent,
+        expected_version: int,
+        owner: str,
+        now: datetime,
+    ) -> AgentRunSnapshot:
+        """Commit run.failed and reconcile every pending durable attempt."""
+
+        owner, now, _ = self._lease_args(owner, now, 1)
+        return self._append_event(
+            event,
+            expected_version,
+            lease_owner=owner,
+            lease_now=now,
+            finalize_run_reservations=True,
+        )
+
     def _append_event(
         self,
         event: AgentEvent,
@@ -322,6 +384,8 @@ class AgentRepository:
         lease_owner: str | None = None,
         lease_now: datetime | None = None,
         finalize_provider_reservations: bool = False,
+        finalize_planner_reservations: bool = False,
+        finalize_run_reservations: bool = False,
     ) -> AgentRunSnapshot:
         if type(expected_version) is not int or expected_version < 0:
             raise ValueError("expected_version must be a nonnegative integer")
@@ -370,6 +434,60 @@ class AgentRepository:
                     event_calls = sanitized.payload.get("provider_calls")
                     if type(event_calls) is not int or event_calls != pending_calls:
                         raise RepositoryError("provider reservation count is inconsistent")
+                if finalize_planner_reservations:
+                    if sanitized.event_type not in {
+                        "plan.proposed",
+                        "checkpoint.requested",
+                        "run.paused",
+                        "run.cancelled",
+                    }:
+                        raise RepositoryError(
+                            "planner reservations require a planner outcome"
+                        )
+                    pending_planner_calls = connection.execute(
+                        """SELECT COUNT(*) FROM agent_planner_call_reservations
+                        WHERE run_id = ? AND step_id = ? AND status = 'pending'""",
+                        (sanitized.run_id, sanitized.step_id),
+                    ).fetchone()[0]
+                    event_planner_calls = sanitized.payload.get("planner_calls")
+                    if (
+                        type(event_planner_calls) is not int
+                        or event_planner_calls != pending_planner_calls
+                        or pending_planner_calls not in {1, 2}
+                    ):
+                        raise RepositoryError(
+                            "planner reservation count is inconsistent"
+                        )
+                if finalize_run_reservations:
+                    if sanitized.event_type != "run.failed":
+                        raise RepositoryError(
+                            "run reservation reconciliation requires run.failed"
+                        )
+                    pending_run_provider_calls = connection.execute(
+                        """SELECT COUNT(*) FROM agent_provider_call_reservations
+                        WHERE run_id = ? AND status = 'pending'""",
+                        (sanitized.run_id,),
+                    ).fetchone()[0]
+                    pending_run_planner_calls = connection.execute(
+                        """SELECT COUNT(*) FROM agent_planner_call_reservations
+                        WHERE run_id = ? AND status = 'pending'""",
+                        (sanitized.run_id,),
+                    ).fetchone()[0]
+                    event_run_provider_calls = sanitized.payload.get(
+                        "provider_calls"
+                    )
+                    event_run_planner_calls = sanitized.payload.get(
+                        "planner_calls"
+                    )
+                    if (
+                        type(event_run_provider_calls) is not int
+                        or event_run_provider_calls != pending_run_provider_calls
+                        or type(event_run_planner_calls) is not int
+                        or event_run_planner_calls != pending_run_planner_calls
+                    ):
+                        raise RepositoryError(
+                            "run reservation count is inconsistent"
+                        )
                 new_snapshot = reduce_event(snapshot, sanitized)
                 self._checkpoint_row(connection, sanitized, new_snapshot)
                 connection.execute(
@@ -404,6 +522,26 @@ class AgentRepository:
                         SET status = 'committed', committed_at = ?
                         WHERE run_id = ? AND step_id = ? AND status = 'pending'""",
                         (_iso(commit_time), sanitized.run_id, sanitized.step_id),
+                    )
+                if finalize_planner_reservations:
+                    connection.execute(
+                        """UPDATE agent_planner_call_reservations
+                        SET status = 'committed', committed_at = ?
+                        WHERE run_id = ? AND step_id = ? AND status = 'pending'""",
+                        (_iso(commit_time), sanitized.run_id, sanitized.step_id),
+                    )
+                if finalize_run_reservations:
+                    connection.execute(
+                        """UPDATE agent_provider_call_reservations
+                        SET status = 'committed', committed_at = ?
+                        WHERE run_id = ? AND status = 'pending'""",
+                        (_iso(commit_time), sanitized.run_id),
+                    )
+                    connection.execute(
+                        """UPDATE agent_planner_call_reservations
+                        SET status = 'committed', committed_at = ?
+                        WHERE run_id = ? AND status = 'pending'""",
+                        (_iso(commit_time), sanitized.run_id),
                     )
                 result = new_snapshot
                 connection.commit()
@@ -548,6 +686,130 @@ class AgentRepository:
             except (
                 LeaseLost,
                 ProviderReservationRejected,
+                RunNotFound,
+            ):
+                connection.rollback()
+                raise
+            except Exception:
+                connection.rollback()
+                raise
+
+    def count_planner_call_reservations(
+        self, run_id: str, *, step_id: str | None = None, pending_only: bool = False
+    ) -> int:
+        run_id = self._bounded_storage_id(run_id, name="run_id")
+        clauses = ["run_id = ?"]
+        parameters: list[str] = [run_id]
+        if step_id is not None:
+            clauses.append("step_id = ?")
+            parameters.append(self._bounded_storage_id(step_id, name="step_id"))
+        if pending_only:
+            clauses.append("status = 'pending'")
+        with self._connection() as connection:
+            return int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM agent_planner_call_reservations WHERE "
+                    + " AND ".join(clauses),
+                    parameters,
+                ).fetchone()[0]
+            )
+
+    def get_pending_planner_step(self, run_id: str) -> str | None:
+        run_id = self._bounded_storage_id(run_id, name="run_id")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT DISTINCT step_id FROM agent_planner_call_reservations
+                WHERE run_id = ? AND status = 'pending' ORDER BY step_id""",
+                (run_id,),
+            ).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise RepositoryError("planner reservation state is inconsistent")
+        return str(rows[0]["step_id"])
+
+    def reserve_planner_call(
+        self,
+        run_id: str,
+        owner: str,
+        step_id: str,
+        reservation_id: str,
+        phase: str,
+        now: datetime,
+    ) -> int:
+        """Atomically authorize and consume one planner attempt."""
+
+        run_id = self._bounded_storage_id(run_id, name="run_id")
+        step_id = self._bounded_storage_id(step_id, name="step_id")
+        reservation_id = self._bounded_storage_id(
+            reservation_id, name="reservation_id"
+        )
+        if phase not in {"initial", "repair"}:
+            raise ValueError("planner phase is invalid")
+        owner, now, _ = self._lease_args(owner, now, 1)
+        with self._connection() as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                commit_time = self._commit_time()
+                row = connection.execute(
+                    "SELECT * FROM agent_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise RunNotFound("run not found")
+                snapshot = self._snapshot_from_row(row)
+                expiry = _parse_iso(row["lease_expires_at"])
+                effective_now = max(now, commit_time)
+                if (
+                    row["lease_owner"] != owner
+                    or expiry is None
+                    or expiry <= effective_now
+                ):
+                    raise LeaseLost("run lease is no longer held")
+                if snapshot.cancel_requested:
+                    raise PlannerReservationCancelled("planner call cancelled")
+                if (
+                    snapshot.status != "planning"
+                    or snapshot.pause_requested
+                    or snapshot.open_checkpoint is not None
+                ):
+                    raise PlannerReservationRejected(
+                        "planner call is not authorized"
+                    )
+                consumed = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM agent_planner_call_reservations WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()[0]
+                )
+                consumed = max(consumed, snapshot.usage.planner_calls)
+                if consumed >= snapshot.budget.max_planner_calls:
+                    raise PlannerReservationBudgetExhausted(
+                        "planner call budget exhausted"
+                    )
+                try:
+                    connection.execute(
+                        """INSERT INTO agent_planner_call_reservations
+                        (reservation_id, run_id, step_id, phase, lease_owner,
+                         status, reserved_at, committed_at)
+                        VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)""",
+                        (
+                            reservation_id,
+                            run_id,
+                            step_id,
+                            phase,
+                            owner,
+                            _iso(commit_time),
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise PlannerReservationRejected(
+                        "planner reservation already exists"
+                    ) from exc
+                connection.commit()
+                return consumed + 1
+            except (
+                LeaseLost,
+                PlannerReservationRejected,
                 RunNotFound,
             ):
                 connection.rollback()

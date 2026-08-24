@@ -486,6 +486,27 @@ def test_terminal_reason_ignores_unbounded_or_non_string_payload_facts():
     assert state.terminal_reason == "Completed."
 
 
+def test_run_failed_replays_reconciled_provider_and_planner_attempts():
+    state = reduce_event(snapshot(), event("run.created", 1))
+
+    state = reduce_event(
+        state,
+        event(
+            "run.failed",
+            2,
+            payload={
+                "reason": "artifact_persistence_failed",
+                "provider_calls": 2,
+                "planner_calls": 1,
+            },
+        ),
+    )
+
+    assert state.status == "failed"
+    assert state.usage.provider_calls == 2
+    assert state.usage.planner_calls == 1
+
+
 def test_pause_request_is_idempotently_true():
     state = reduce_event(snapshot(), event("run.created", 1))
     state = reduce_event(state, event("run.pause_requested", 2))

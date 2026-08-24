@@ -183,6 +183,7 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         result.pause_requested = True
     elif event_type == "run.paused":
         result.status = "paused"
+        result.usage.planner_calls += _planner_call_count(payload)
         result.pause_requested = False
     elif event_type == "run.resumed":
         result.status = "awaiting_human" if result.open_checkpoint is not None else "planning"
@@ -191,12 +192,20 @@ def reduce_event(snapshot: AgentRunSnapshot, event: AgentEvent) -> AgentRunSnaps
         result.cancel_requested = True
     elif event_type == "run.cancelled":
         result.status = "cancelled"
+        result.usage.planner_calls += _planner_call_count(payload)
         result.open_checkpoint = None
         result.pause_requested = False
         result.cancel_requested = False
         result.terminal_reason = _safe_reason(event)
     elif event_type in {"run.completed", "run.completed_with_errors", "run.failed"}:
         result.status = event_type.removeprefix("run.")
+        if event_type == "run.failed":
+            provider_calls = _nonnegative_int(_fact(payload, "provider_calls"))
+            planner_calls = _nonnegative_int(_fact(payload, "planner_calls"))
+            if provider_calls is not None:
+                result.usage.provider_calls += provider_calls
+            if planner_calls is not None:
+                result.usage.planner_calls += planner_calls
         result.open_checkpoint = None
         result.pause_requested = False
         result.cancel_requested = False
