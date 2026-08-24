@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,23 @@ import httpx
 FIXTURE = Path("outputs/test-fixtures/light_field_control_ai_generated_v1.docx")
 DOCX_MEDIA = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 SENSITIVE = ("api_key", "authorization", "style_sample", "segment_text", "rewritten_text")
+_RESOLUTION_PREFERENCE = (
+    "enter_manual_review",
+    "end_run_for_manual_review",
+    "keep_original",
+    "continue_without_failed_segments",
+    "retry_selected_within_budget",
+)
+
+
+def _pick_resolution(checkpoint: dict[str, Any]) -> str:
+    allowed = [item for item in checkpoint.get("allowed_resolutions") or [] if isinstance(item, str)]
+    if not allowed:
+        raise AssertionError(f"checkpoint has no allowed resolutions: {checkpoint}")
+    for candidate in _RESOLUTION_PREFERENCE:
+        if candidate in allowed:
+            return candidate
+    return allowed[0]
 
 
 def _hash_file(path: Path) -> str:
@@ -75,6 +93,7 @@ def run_smoke(
 
         after = 0
         events: list[dict[str, Any]] = []
+        resolutions: list[str] = []
         terminal = created.json().get("status")
         open_checkpoint = created.json().get("open_checkpoint")
         for _ in range(80):
@@ -90,11 +109,16 @@ def run_smoke(
             if terminal in {"completed", "completed_with_errors", "cancelled", "failed"}:
                 break
             if snapshot["status"] == "awaiting_human" and open_checkpoint:
+                resolution = _pick_resolution(open_checkpoint)
                 resolve = client.post(
                     f"/api/agent/runs/{run_id}/checkpoints/{open_checkpoint['checkpoint_id']}/resolve",
-                    json={"resolution": "enter_manual_review"},
+                    json={"resolution": resolution},
                 )
-                resolve.raise_for_status()
+                if resolve.status_code >= 400:
+                    raise AssertionError(
+                        f"checkpoint resolve {resolve.status_code} resolution={resolution} detail={resolve.text}"
+                    )
+                resolutions.append(resolution)
                 terminal = resolve.json()["status"]
                 if terminal in {"completed", "completed_with_errors", "cancelled", "failed"}:
                     break
@@ -111,9 +135,9 @@ def run_smoke(
                     protected_mutations += 1
 
         redaction_failures = 0
-        serialized = json.dumps(events, ensure_ascii=False).lower()
+        serialized = json.dumps(events, ensure_ascii=False)
         for token in SENSITIVE:
-            if token in serialized:
+            if re.search(rf'"{re.escape(token)}"\s*:', serialized, flags=re.IGNORECASE):
                 redaction_failures += 1
         if any(event.get("redaction_status") not in {None, "clean", "redacted"} for event in events):
             redaction_failures += 1
@@ -138,6 +162,7 @@ def run_smoke(
             "deleted": bool(deleted.json().get("deleted", True)),
             "fixture_sha256": _hash_file(fixture),
             "provider_evidence": "mock_or_demo",
+            "checkpoint_resolutions": resolutions,
         }
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)

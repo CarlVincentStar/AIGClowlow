@@ -238,7 +238,7 @@ Mock 模式与真实后端共享同一套 TypeScript 契约：前端内置 Mock 
 - 外部效果宣传门保持 **blocked**：授权样本 1/10、外部检测器 0/3、盲审 0/5。在补齐合法证据并独立审阅前，README、界面和发布说明不得承诺任何检测结果。
 - 本轮真实 HTTP 工作流可用；改写正文仍是 Mock，编校质量未验收。不要把 Mock 输出当真实润色效果。
 
-v1.9 受控 Agent 运行时在 `codex/v19-agent-harness`。该分支已提供 `/api/agent/runs` REST/SSE 和前端任务驾驶舱；默认 `AGENT_RUNTIME_ENABLED=false`，未开启时仍走原来的上传 → 改写 → 对比路径。确定性/Mock 证据只证明编排可恢复，不证明改写质量，也不构成任何外部检测效果。
+v1.9 受控 Agent 运行时在 `codex/v19-agent-harness`。该分支已提供 `/api/agent/runs` REST/SSE 和前端任务驾驶舱；默认 `AGENT_RUNTIME_ENABLED=false`，未开启时仍走原来的上传 → 改写 → 对比路径。确定性/Mock 证据只证明编排可恢复，不证明改写质量，也不构成任何外部检测效果。烟测按 checkpoint 的 `allowed_resolutions` 决议（例如 `integrity_failure` 走 `end_run_for_manual_review`），不写死 `enter_manual_review`。
 
 ```bash
 # 启用 agent 运行时后，可用确定性烟测（需另开后端；钉死 mock，避免误烧真实 provider）
