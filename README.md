@@ -228,6 +228,18 @@ API Key 仅在后端设置中使用，不写入前端、日志、导出包或 pr
 
 Mock 模式与真实后端共享同一套 TypeScript 契约：前端内置 Mock 同样返回确定性的评估 / 历史 / 用量，并按改写密度产生可见差异，便于无后端演示。
 
+## v1.8 可信 MVP（当前发布线）
+
+当前 `main` 的产品口径是 **v1.8 可信 MVP**，不是「已验证能降低检测率」的发布。细节与证据见 `outputs/evaluation/v1.8-release-readout.md` 与 `frontend/ACCEPTANCE.md`。
+
+- Mock 只演示上传 / 改写 / 对比 / 导出流程，不展示伪造的「质量通过 92」「风险 0」。
+- 数字、年份、引文、作者名、保护术语、否定词和比较方向是硬门禁，与 `REWRITE_QUALITY_CHECK` 是否开启无关。
+- 本地启发式评估必须带 `evidence_level=local_heuristic`，只叫表达模式提示，不叫检测率。
+- 外部效果宣传门保持 **blocked**：授权样本 1/10、外部检测器 0/3、盲审 0/5。在补齐合法证据并独立审阅前，README、界面和发布说明不得承诺任何检测结果。
+- 本轮真实 HTTP 工作流可用；改写正文仍是 Mock，编校质量未验收。不要把 Mock 输出当真实润色效果。
+
+v1.9 受控 Agent 运行时在 `codex/v19-agent-harness`，尚未合入 `main`，也没有对用户开放的 `/api/agent` 入口。
+
 ## 数据保留与清理
 
 `RETENTION_HOURS`（默认 `1`）控制内存中原文、源 DOCX 字节与任务的保留时长。超期的终态任务及其
