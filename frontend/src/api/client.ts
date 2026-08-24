@@ -3,6 +3,9 @@
 
 import type {
   ActiveTaskResponse,
+  AgentEventPage,
+  AgentRunCreateRequest,
+  AgentRunResponse,
   BulkAcceptResponse,
   BulkSegmentActionResponse,
   ChangeDensity,
@@ -84,6 +87,13 @@ export interface ApiClient {
     },
   ): Promise<RewriteResponse>;
   exportDoc(docId: string, format: "docx" | "txt"): Promise<Blob>;
+  createAgentRun(req: AgentRunCreateRequest): Promise<AgentRunResponse>;
+  getAgentRun(runId: string): Promise<AgentRunResponse>;
+  getAgentEvents(runId: string, after?: number): Promise<AgentEventPage>;
+  pauseAgentRun(runId: string): Promise<AgentRunResponse>;
+  resumeAgentRun(runId: string): Promise<AgentRunResponse>;
+  cancelAgentRun(runId: string): Promise<AgentRunResponse>;
+  resolveAgentCheckpoint(runId: string, checkpointId: string, resolution: string): Promise<AgentRunResponse>;
 }
 
 // 携带 HTTP 状态码的错误，便于页面区分处理（例如 409 表示该文档已有任务进行中）。
@@ -342,5 +352,52 @@ export class HttpApiClient implements ApiClient {
       throw await apiErrorFromResponse(res, "导出失败");
     }
     return res.blob();
+  }
+
+  async createAgentRun(req: AgentRunCreateRequest): Promise<AgentRunResponse> {
+    const res = await fetch("/api/agent/runs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    return asJson<AgentRunResponse>(res);
+  }
+
+  async getAgentRun(runId: string): Promise<AgentRunResponse> {
+    const res = await fetch(`/api/agent/runs/${runId}`);
+    return asJson<AgentRunResponse>(res);
+  }
+
+  async getAgentEvents(runId: string, after = 0): Promise<AgentEventPage> {
+    const res = await fetch(`/api/agent/runs/${runId}/events?after=${after}`);
+    return asJson<AgentEventPage>(res);
+  }
+
+  async pauseAgentRun(runId: string): Promise<AgentRunResponse> {
+    const res = await fetch(`/api/agent/runs/${runId}/pause`, { method: "POST" });
+    return asJson<AgentRunResponse>(res);
+  }
+
+  async resumeAgentRun(runId: string): Promise<AgentRunResponse> {
+    const res = await fetch(`/api/agent/runs/${runId}/resume`, { method: "POST" });
+    return asJson<AgentRunResponse>(res);
+  }
+
+  async cancelAgentRun(runId: string): Promise<AgentRunResponse> {
+    const res = await fetch(`/api/agent/runs/${runId}/cancel`, { method: "POST" });
+    return asJson<AgentRunResponse>(res);
+  }
+
+  async resolveAgentCheckpoint(
+    runId: string,
+    checkpointId: string,
+    resolution: string,
+  ): Promise<AgentRunResponse> {
+    const res = await fetch(`/api/agent/runs/${runId}/checkpoints/${checkpointId}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ resolution }),
+    });
+    return asJson<AgentRunResponse>(res);
   }
 }

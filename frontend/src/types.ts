@@ -214,6 +214,10 @@ export interface RuntimeSettings {
   rewrite_api_key_configured: boolean;
   rewrite_model: string;
   rewrite_quality_check: boolean;
+  agent_runtime_enabled: boolean;
+  agent_planner: string;
+  agent_planner_model: string;
+  agent_planner_api_key_configured: boolean;
 }
 
 export interface RuntimeSettingsUpdate {
@@ -352,3 +356,94 @@ export interface UsageSnapshot {
   output_chars: number;
   estimated_input_words: number;
 }
+
+export type AgentRunStatus =
+  | "queued"
+  | "planning"
+  | "executing"
+  | "awaiting_human"
+  | "paused"
+  | "completed"
+  | "completed_with_errors"
+  | "cancelled"
+  | "failed";
+
+export interface AgentBudget {
+  max_steps: number;
+  max_planner_calls: number;
+  max_replans: number;
+  max_no_progress: number;
+  max_wall_seconds: number;
+  max_provider_calls: number;
+}
+
+export interface AgentUsage {
+  steps: number;
+  planner_calls: number;
+  replans: number;
+  provider_calls: number;
+  consecutive_no_progress: number;
+  elapsed_seconds: number;
+}
+
+export interface AgentCheckpoint {
+  checkpoint_id: string;
+  kind: string;
+  reason: string;
+  allowed_resolutions: string[];
+  resolved_as?: string | null;
+}
+
+export interface AgentRunCreateRequest extends RewriteRequest {
+  goal: string;
+}
+
+export interface AgentRunResponse {
+  run_id: string;
+  doc_id: string;
+  goal: string;
+  status: AgentRunStatus;
+  constraints: Record<string, unknown>;
+  budget: AgentBudget;
+  usage: AgentUsage;
+  planner: string;
+  planner_model?: string | null;
+  version?: number;
+  last_sequence: number;
+  plan_revision?: number;
+  current_step_id?: string | null;
+  open_checkpoint?: AgentCheckpoint | null;
+  terminal_reason?: string | null;
+  pause_requested?: boolean;
+  cancel_requested?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface AgentEvent {
+  schema_version: "1";
+  run_id: string;
+  sequence: number;
+  step_id: string;
+  event_type: string;
+  created_at: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  evidence_refs: string[];
+  redaction_status: "clean" | "redacted";
+}
+
+export interface AgentEventPage {
+  events: AgentEvent[];
+  next_cursor: number;
+}
+
+export interface AgentRunView {
+  runId: string;
+  status: AgentRunStatus;
+  lastSequence: number;
+  events: AgentEvent[];
+}
+
+export type ExecutionRef = { kind: "agent"; id: string } | { kind: "legacy"; id: string };
+

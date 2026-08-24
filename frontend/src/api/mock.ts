@@ -16,6 +16,11 @@ import {
 } from "./segmentRules";
 import type {
   ActiveTaskResponse,
+  AgentEvent,
+  AgentEventPage,
+  AgentRunCreateRequest,
+  AgentRunResponse,
+  AgentRunStatus,
   BulkAcceptResponse,
   BulkSegmentActionResponse,
   ChangeDensity,
@@ -63,6 +68,9 @@ function deleteMockDocumentState(docId: string): number {
   docs.delete(docId);
   mockHistory.delete(docId);
   mockExpirations.delete(docId);
+  for (const [runId, item] of Array.from(mockAgentRuns.entries())) {
+    if (item.run.doc_id === docId) mockAgentRuns.delete(runId);
+  }
   let tasksDeleted = 0;
   for (const [taskId, task] of Array.from(tasks.entries())) {
     if (task.doc_id !== docId) continue;
@@ -92,6 +100,8 @@ function activeMockTaskForDocument(docId: string): MockTask | undefined {
 function ensureMockDocumentIdle(docId: string): void {
   const activeTask = activeMockTaskForDocument(docId);
   if (activeTask) throw activeTaskConflict(activeTask.task_id);
+  const activeRun = activeMockAgentRunForDocument(docId);
+  if (activeRun) throw activeTaskConflict(activeRun.run.run_id);
 }
 
 function mockDocumentStillExists(document: DocumentModel): boolean {
@@ -103,7 +113,26 @@ let runtimeSettings: RuntimeSettings = {
   rewrite_api_key_configured: false,
   rewrite_model: "deepseek-chat",
   rewrite_quality_check: false,
+  agent_runtime_enabled: false,
+  agent_planner: "deterministic",
+  agent_planner_model: "",
+  agent_planner_api_key_configured: false,
 };
+
+interface MockAgentRun {
+  run: AgentRunResponse;
+  events: AgentEvent[];
+}
+
+const mockAgentRuns = new Map<string, MockAgentRun>();
+
+function activeMockAgentRunForDocument(docId: string): MockAgentRun | undefined {
+  return Array.from(mockAgentRuns.values()).find(
+    (item) =>
+      item.run.doc_id === docId &&
+      !["completed", "completed_with_errors", "cancelled", "failed"].includes(item.run.status),
+  );
+}
 
 // 与后端 strategy.PROMPT_PROFILE 对齐，供 Mock 演示「策略已应用」证据。
 function mockRewriteMeta(
@@ -692,6 +721,10 @@ export class MockApiClient implements ApiClient {
       rewrite_api_key_configured: keyConfigured,
       rewrite_model: settings.rewrite_model?.trim() || runtimeSettings.rewrite_model,
       rewrite_quality_check: settings.rewrite_quality_check,
+      agent_runtime_enabled: runtimeSettings.agent_runtime_enabled,
+      agent_planner: runtimeSettings.agent_planner,
+      agent_planner_model: runtimeSettings.agent_planner_model,
+      agent_planner_api_key_configured: runtimeSettings.agent_planner_api_key_configured,
     };
     await delay(120);
     return { ...runtimeSettings };
@@ -1174,4 +1207,162 @@ export class MockApiClient implements ApiClient {
     const content = `（Mock 导出 · 真实环境由后端生成保留排版的 .docx）\n\n${lines.join("\n\n")}`;
     return new Blob([content], { type: "text/plain;charset=utf-8" });
   }
+
+  async createAgentRun(req: AgentRunCreateRequest): Promise<AgentRunResponse> {
+    this.cleanupExpired();
+    if (!runtimeSettings.agent_runtime_enabled) {
+      throw new Error("Agent runtime is disabled.");
+    }
+    const doc = docs.get(req.doc_id);
+    if (!doc) throw new Error("文档不存在");
+    ensureMockDocumentIdle(req.doc_id);
+    const runId = uuid();
+    const now = this.nowIso();
+    const events: AgentEvent[] = [
+      mockPublicEvent(runId, 1, "run.created", "Run created."),
+      mockPublicEvent(runId, 2, "plan.proposed", "Plan proposed."),
+      mockPublicEvent(runId, 3, "tool.completed", "正在运行质量检查", {
+        tool_name: "quality.evaluate",
+        status: "succeeded",
+      }),
+      mockPublicEvent(runId, 4, "checkpoint.requested", "Human checkpoint requested.", {
+        checkpoint_id: "final-review",
+        kind: "final_review",
+        reason: "请确认是否进入人工复核。",
+        allowed_resolutions: ["enter_manual_review", "keep_original"],
+      }),
+    ];
+    const run: AgentRunResponse = {
+      run_id: runId,
+      doc_id: req.doc_id,
+      goal: req.goal,
+      status: "awaiting_human",
+      constraints: {
+        language: req.language,
+        strength: req.strength,
+        style_sample_configured: Boolean(req.style_sample && req.style_sample.trim()),
+      },
+      budget: {
+        max_steps: 40,
+        max_planner_calls: 20,
+        max_replans: 5,
+        max_no_progress: 3,
+        max_wall_seconds: 900,
+        max_provider_calls: 8,
+      },
+      usage: {
+        steps: 4,
+        planner_calls: 1,
+        replans: 0,
+        provider_calls: 0,
+        consecutive_no_progress: 0,
+        elapsed_seconds: 1,
+      },
+      planner: "deterministic",
+      last_sequence: 4,
+      open_checkpoint: {
+        checkpoint_id: "final-review",
+        kind: "final_review",
+        reason: "请确认是否进入人工复核。",
+        allowed_resolutions: ["enter_manual_review", "keep_original"],
+      },
+      created_at: now,
+      updated_at: now,
+    };
+    mockAgentRuns.set(runId, { run, events });
+    return { ...run, open_checkpoint: run.open_checkpoint ? { ...run.open_checkpoint } : null };
+  }
+
+  async getAgentRun(runId: string): Promise<AgentRunResponse> {
+    this.cleanupExpired();
+    const item = mockAgentRuns.get(runId);
+    if (!item) throw new Error("Agent run not found.");
+    return {
+      ...item.run,
+      open_checkpoint: item.run.open_checkpoint ? { ...item.run.open_checkpoint } : null,
+    };
+  }
+
+  async getAgentEvents(runId: string, after = 0): Promise<AgentEventPage> {
+    this.cleanupExpired();
+    const item = mockAgentRuns.get(runId);
+    if (!item) throw new Error("Agent run not found.");
+    const events = item.events.filter((event) => event.sequence > after);
+    return { events, next_cursor: events.length ? events[events.length - 1].sequence : after };
+  }
+
+  async pauseAgentRun(runId: string): Promise<AgentRunResponse> {
+    return this._setMockAgentStatus(runId, "paused");
+  }
+
+  async resumeAgentRun(runId: string): Promise<AgentRunResponse> {
+    return this._setMockAgentStatus(runId, "planning");
+  }
+
+  async cancelAgentRun(runId: string): Promise<AgentRunResponse> {
+    return this._setMockAgentStatus(runId, "cancelled");
+  }
+
+  async resolveAgentCheckpoint(
+    runId: string,
+    checkpointId: string,
+    resolution: string,
+  ): Promise<AgentRunResponse> {
+    this.cleanupExpired();
+    const item = mockAgentRuns.get(runId);
+    if (!item) throw new Error("Agent run not found.");
+    if (item.run.open_checkpoint?.checkpoint_id !== checkpointId) {
+      throw new Error("checkpoint identity is invalid");
+    }
+    if (!item.run.open_checkpoint.allowed_resolutions.includes(resolution)) {
+      throw new Error("checkpoint resolution is not allowed");
+    }
+    const nextStatus: AgentRunStatus =
+      resolution === "keep_original" || resolution === "enter_manual_review" || resolution === "end_run_for_manual_review"
+        ? "completed"
+        : "planning";
+    item.events.push(
+      mockPublicEvent(runId, item.events.length + 1, "checkpoint.resolved", "Human checkpoint resolved.", {
+        checkpoint_id: checkpointId,
+        resolution,
+      }),
+    );
+    item.run = {
+      ...item.run,
+      status: nextStatus,
+      last_sequence: item.events.length,
+      open_checkpoint: null,
+      terminal_reason: nextStatus === "completed" ? "manual_review_handoff" : null,
+    };
+    return this.getAgentRun(runId);
+  }
+
+  private async _setMockAgentStatus(runId: string, status: AgentRunStatus): Promise<AgentRunResponse> {
+    this.cleanupExpired();
+    const item = mockAgentRuns.get(runId);
+    if (!item) throw new Error("Agent run not found.");
+    item.run = { ...item.run, status };
+    return this.getAgentRun(runId);
+  }
+}
+
+function mockPublicEvent(
+  runId: string,
+  sequence: number,
+  eventType: string,
+  summary: string,
+  payload: Record<string, unknown> = {},
+): AgentEvent {
+  return {
+    schema_version: "1",
+    run_id: runId,
+    sequence,
+    step_id: `mock-${sequence}`,
+    event_type: eventType,
+    created_at: new Date().toISOString(),
+    summary,
+    payload,
+    evidence_refs: ["mock-evidence"],
+    redaction_status: "clean",
+  };
 }

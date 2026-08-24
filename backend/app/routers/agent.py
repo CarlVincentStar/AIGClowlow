@@ -285,7 +285,7 @@ async def list_agent_events(run_id: str, after: int = 0):
 async def stream_agent_events(run_id: str, request: Request):
     _require_runtime()
     _require_run(run_id)
-    raw_last = request.headers.get("last-event-id") or "0"
+    raw_last = request.query_params.get("after") or request.headers.get("last-event-id") or "0"
     try:
         after = max(int(raw_last), 0)
     except ValueError:
