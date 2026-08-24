@@ -686,6 +686,7 @@ function buildMockEvaluation(doc: DocumentModel): DocumentEvaluation {
 
 export interface MockApiClientOptions {
   now?: () => number;
+  agentRuntimeEnabled?: boolean;
 }
 
 export class MockApiClient implements ApiClient {
@@ -693,6 +694,13 @@ export class MockApiClient implements ApiClient {
 
   constructor(options: MockApiClientOptions = {}) {
     this.now = options.now ?? Date.now;
+    runtimeSettings = {
+      ...runtimeSettings,
+      agent_runtime_enabled:
+        options.agentRuntimeEnabled ??
+        String((import.meta as { env?: { VITE_AGENT_RUNTIME_ENABLED?: string } }).env?.VITE_AGENT_RUNTIME_ENABLED ?? "") ===
+          "true",
+    };
   }
 
   private cleanupExpired(): void {
@@ -870,7 +878,7 @@ export class MockApiClient implements ApiClient {
   async getActiveTask(docId: string): Promise<ActiveTaskResponse> {
     this.cleanupExpired();
     if (!docs.has(docId)) throw new Error("文档不存在");
-    return { active_task_id: activeMockTaskForDocument(docId)?.task_id ?? null };
+    return { active_task_id: activeMockTaskForDocument(docId)?.task_id ?? activeMockAgentRunForDocument(docId)?.run.run_id ?? null };
   }
 
   async getResult(docId: string): Promise<DocumentModel> {
@@ -1221,7 +1229,7 @@ export class MockApiClient implements ApiClient {
     const events: AgentEvent[] = [
       mockPublicEvent(runId, 1, "run.created", "Run created."),
       mockPublicEvent(runId, 2, "plan.proposed", "Plan proposed."),
-      mockPublicEvent(runId, 3, "tool.completed", "正在运行质量检查", {
+      mockPublicEvent(runId, 3, "tool.completed", "已运行本地启发式检查（演示）", {
         tool_name: "quality.evaluate",
         status: "succeeded",
       }),
@@ -1321,6 +1329,9 @@ export class MockApiClient implements ApiClient {
       resolution === "keep_original" || resolution === "enter_manual_review" || resolution === "end_run_for_manual_review"
         ? "completed"
         : "planning";
+    if (nextStatus === "completed" && resolution !== "keep_original") {
+      this._applyDemoRewrite(item.run.doc_id, item.run.constraints);
+    }
     item.events.push(
       mockPublicEvent(runId, item.events.length + 1, "checkpoint.resolved", "Human checkpoint resolved.", {
         checkpoint_id: checkpointId,
@@ -1335,6 +1346,20 @@ export class MockApiClient implements ApiClient {
       terminal_reason: nextStatus === "completed" ? "manual_review_handoff" : null,
     };
     return this.getAgentRun(runId);
+  }
+
+  private _applyDemoRewrite(docId: string, constraints: Record<string, unknown>): void {
+    const doc = docs.get(docId);
+    if (!doc) return;
+    const language = (constraints.language === "en" ? "en" : "zh") as Language;
+    const strength = (
+      constraints.strength === "light" || constraints.strength === "strong" ? constraints.strength : "standard"
+    ) as Strength;
+    for (const seg of doc.segments) {
+      if (!isLockedProtectedSegment(seg)) {
+        markMockRewriteDone(seg, mockRewrite(seg.text, strength, language));
+      }
+    }
   }
 
   private async _setMockAgentStatus(runId: string, status: AgentRunStatus): Promise<AgentRunResponse> {
