@@ -202,6 +202,144 @@ def test_event_database_removes_nested_and_textual_credentials(tmp_path):
     assert not any(secret in raw for secret in secrets)
 
 
+def test_event_database_redacts_complete_credential_header_lines(tmp_path):
+    repo = setup_repo(tmp_path)
+    secrets = {
+        "digest-secret",
+        "aws-credential-secret",
+        "aws-signature-secret",
+        "negotiate-secret",
+        "cookie-secret",
+        "csrf-secret",
+        "set-cookie-secret",
+    }
+    explanation = "Normal explanation remains, with commas; and semicolons."
+    repo.append_event(
+        event(
+            payload={
+                "reason_summary": (
+                    'aUtHoRiZaTiOn: Digest username="u", '
+                    'response="digest-secret"\r\n'
+                    f"{explanation}\n"
+                    "Proxy-Authorization = AWS4-HMAC-SHA256 "
+                    "Credential=aws-credential-secret, "
+                    "SignedHeaders=host;x-amz-date, "
+                    "Signature=aws-signature-secret\n"
+                    "AUTHORIZATION: Negotiate negotiate-secret\r\n"
+                    "cOoKiE: session=cookie-secret; csrftoken=csrf-secret\n"
+                    "Set-Cookie = session=set-cookie-secret; Path=/; HttpOnly"
+                )
+            }
+        ),
+        expected_version=0,
+    )
+
+    stored = repo.list_events("run-1")[0]
+    summary = stored.payload["reason_summary"]
+    assert stored.redaction_status == "redacted"
+    assert not any(secret in summary for secret in secrets)
+    assert explanation in summary
+    assert "\r\n" in summary
+    assert "\n" in summary
+    with sqlite3.connect(tmp_path / "agent.sqlite3") as connection:
+        raw = connection.execute("select event_json from agent_events").fetchone()[0]
+    assert not any(secret in raw for secret in secrets)
+
+
+def test_credential_headers_are_redacted_when_prefixed_by_prose_or_bullets(tmp_path):
+    repo = setup_repo(tmp_path)
+    explanation = "The next line is ordinary explanatory text."
+    repo.append_event(
+        event(
+            payload={
+                "reason_summary": (
+                    "Diagnostic note Authorization: Digest username=\"u\", "
+                    "response=\"inline-digest-secret\"\r\n"
+                    f"{explanation}\n"
+                    "- pRoXy-AuThOrIzAtIoN: AWS4-HMAC-SHA256 "
+                    "Credential=inline-aws-secret, Signature=inline-signature-secret\n"
+                    "Observed Cookie: session=inline-cookie-secret; "
+                    "csrftoken=inline-csrf-secret"
+                )
+            }
+        ),
+        expected_version=0,
+    )
+
+    summary = repo.list_events("run-1")[0].payload["reason_summary"]
+    for secret in (
+        "inline-digest-secret",
+        "inline-aws-secret",
+        "inline-signature-secret",
+        "inline-cookie-secret",
+        "inline-csrf-secret",
+    ):
+        assert secret not in summary
+    assert "Diagnostic note " in summary
+    assert "- " in summary
+    assert "Observed " in summary
+    assert explanation in summary
+
+
+def test_event_database_redacts_cookie_and_authorization_parent_containers(tmp_path):
+    repo = setup_repo(tmp_path)
+    secrets = {
+        "cookies-secret",
+        "request-cookie-secret",
+        "set-cookie-secret",
+        "set-cookie-underscore-secret",
+        "proxy-auth-secret",
+    }
+    repo.append_event(
+        event(
+            payload={
+                "cookies": {"session": "cookies-secret"},
+                "requestCookies": {"session": "request-cookie-secret"},
+                "set-cookie": "session=set-cookie-secret",
+                "set_cookie": "session=set-cookie-underscore-secret",
+                "ProxyAuthorization": {
+                    "scheme": "Negotiate",
+                    "value": "proxy-auth-secret",
+                },
+                "ordinary_reason": "Keep this normal explanation.",
+            }
+        ),
+        expected_version=0,
+    )
+
+    stored = repo.list_events("run-1")[0]
+    assert stored.redaction_status == "redacted"
+    assert stored.payload["cookies"] == "[REDACTED]"
+    assert stored.payload["requestCookies"] == "[REDACTED]"
+    assert stored.payload["set-cookie"] == "[REDACTED]"
+    assert stored.payload["set_cookie"] == "[REDACTED]"
+    assert stored.payload["ProxyAuthorization"] == "[REDACTED]"
+    assert stored.payload["ordinary_reason"] == "Keep this normal explanation."
+    serialized = json.dumps(stored.model_dump(mode="json"), ensure_ascii=False)
+    assert not any(secret in serialized for secret in secrets)
+
+
+def test_textual_scalar_credentials_stop_at_comma_and_semicolon_boundaries(tmp_path):
+    repo = setup_repo(tmp_path)
+    repo.append_event(
+        event(
+            payload={
+                "reason_summary": (
+                    "api_key=comma-secret, keep comma explanation; "
+                    "PASSWORD: semicolon-secret; keep semicolon explanation"
+                )
+            }
+        ),
+        expected_version=0,
+    )
+
+    summary = repo.list_events("run-1")[0].payload["reason_summary"]
+    assert "comma-secret" not in summary
+    assert "semicolon-secret" not in summary
+    assert "keep comma explanation" in summary
+    assert "keep semicolon explanation" in summary
+
+
 def test_public_repository_method_wraps_sqlite_failure_without_storage_details(
     tmp_path, monkeypatch
 ):

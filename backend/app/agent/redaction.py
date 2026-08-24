@@ -11,6 +11,10 @@ _EXACT_SENSITIVE = {
     "authorization",
     "auth",
     "cookie",
+    "cookies",
+    "set_cookie",
+    "request_cookies",
+    "proxy_authorization",
     "api_key",
     "token",
     "secret",
@@ -30,6 +34,10 @@ _SUFFIX_SENSITIVE = {
     "authorization",
     "auth",
     "cookie",
+    "cookies",
+    "set_cookie",
+    "request_cookies",
+    "proxy_authorization",
     "api_key",
     "token",
     "secret",
@@ -47,8 +55,18 @@ _SUFFIX_SENSITIVE = {
 }
 _KEY_SEPARATOR = re.compile(r"[^a-z0-9]+")
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_CREDENTIAL_HEADER_NAME = (
+    r"(?:proxy[\s_.-]*authorization|authorization|"
+    r"set[\s_.-]*cookie|cookie)"
+)
+_CREDENTIAL_HEADER_LINE = re.compile(
+    rf"(?i)(?P<prefix>(?<![A-Za-z0-9_]){_CREDENTIAL_HEADER_NAME}"
+    r"[\t ]*[:=][\t ]*)"
+    r"[^\r\n]*"
+)
 _TEXT_CREDENTIAL_KEY = (
-    r"(?:api[\s_.-]*key|authorization|auth|token|secret|password|credentials?)"
+    rf"(?:api[\s_.-]*key|{_CREDENTIAL_HEADER_NAME}|auth|token|secret|"
+    r"password|credentials?)"
 )
 _TEXT_CREDENTIAL_VALUE = (
     r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|'
@@ -63,8 +81,11 @@ _BEARER = re.compile(r"(?i)\bbearer\s+[^\s,;]+")
 
 
 def _redact_credential_text(value: str) -> tuple[str, bool]:
-    result = _CREDENTIAL_ASSIGNMENT.sub(
+    result = _CREDENTIAL_HEADER_LINE.sub(
         lambda match: f"{match.group('prefix')}[REDACTED]", value
+    )
+    result = _CREDENTIAL_ASSIGNMENT.sub(
+        lambda match: f"{match.group('prefix')}[REDACTED]", result
     )
     result = _BEARER.sub("Bearer [REDACTED]", result)
     return result, result != value
