@@ -152,7 +152,13 @@ export function UploadPage({ onStarted }: Props) {
         styleSampleConfigured: Boolean(style_sample),
       };
       if (agentEnabled) {
-        const run = await api.createAgentRun({ ...request, goal: goal.trim().slice(0, 1000) });
+        const trimmedGoal = goal.trim();
+        if (!trimmedGoal) {
+          setError("请填写任务目标。");
+          setBusy(false);
+          return;
+        }
+        const run = await api.createAgentRun({ ...request, goal: trimmedGoal.slice(0, 1000) });
         onStarted(upload, config, { kind: "agent", id: run.run_id });
       } else {
         const task = await api.rewrite(request);

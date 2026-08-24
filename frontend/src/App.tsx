@@ -60,7 +60,7 @@ export default function App() {
   const steps: { key: Step; label: string }[] = [
     { key: "upload", label: "1 上传与设置" },
     execution?.kind === "agent"
-      ? { key: "agent", label: "2 智能体执行" }
+      ? { key: "agent", label: "2 改写执行" }
       : { key: "processing", label: "2 改写处理" },
     { key: "compare", label: "3 对比与导出" },
   ];

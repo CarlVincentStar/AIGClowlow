@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentRunPage } from "./AgentRunPage";
 import type { AgentEvent, AgentRunResponse, AgentRunStatus } from "../types";
 
@@ -86,9 +86,14 @@ function fixtureProps(
 }
 
 describe("AgentRunPage", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
   it("shows public execution evidence without hidden reasoning", () => {
     render(<AgentRunPage {...fixtureProps({ status: "executing" })} />);
-    expect(screen.getByRole("heading", { name: "智能体任务驾驶舱" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "改写任务执行" })).toBeVisible();
     expect(screen.getByText("正在运行质量检查")).toBeVisible();
     expect(screen.getByText(/步骤 4\/40/)).toBeVisible();
     expect(screen.queryByText(/chain.of.thought|思维链/i)).not.toBeInTheDocument();
@@ -110,5 +115,78 @@ describe("AgentRunPage", () => {
     );
     rerender(<AgentRunPage {...fixtureProps({ status: "completed_with_errors" }, undefined, onDone)} />);
     expect(onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not hand cancelled or failed runs to comparison", async () => {
+    const onDone = vi.fn();
+    const onCancel = vi.fn();
+    const cancelAgentRun = vi.fn().mockResolvedValue(makeRun("cancelled"));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    const { rerender } = render(
+      <AgentRunPage
+        {...fixtureProps({ status: "executing" }, undefined, onDone)}
+        onCancel={onCancel}
+        api={{
+          ...fixtureProps({ status: "executing" }).api,
+          cancelAgentRun,
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    await screen.findByRole("heading", { name: "已取消" });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onDone).not.toHaveBeenCalled();
+
+    rerender(
+      <AgentRunPage {...fixtureProps({ status: "failed" }, undefined, onDone)} onCancel={onCancel} />,
+    );
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it("pauses and resumes from the status header", async () => {
+    const pauseAgentRun = vi.fn().mockResolvedValue(makeRun("paused"));
+    const resumeAgentRun = vi.fn().mockResolvedValue(makeRun("planning"));
+    const { rerender } = render(
+      <AgentRunPage
+        {...fixtureProps({ status: "executing" })}
+        api={{
+          ...fixtureProps({ status: "executing" }).api,
+          pauseAgentRun,
+          resumeAgentRun,
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    expect(await screen.findByRole("heading", { name: "已暂停" })).toBeVisible();
+    expect(pauseAgentRun).toHaveBeenCalledWith("run-1");
+
+    rerender(
+      <AgentRunPage
+        {...fixtureProps({ status: "paused" })}
+        api={{
+          ...fixtureProps({ status: "paused" }).api,
+          pauseAgentRun,
+          resumeAgentRun,
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    expect(await screen.findByRole("heading", { name: "规划中" })).toBeVisible();
+    expect(resumeAgentRun).toHaveBeenCalledWith("run-1");
+  });
+
+  it("shows a visible error when the initial snapshot fails", async () => {
+    render(
+      <AgentRunPage
+        runId="run-1"
+        onDone={vi.fn()}
+        api={{
+          ...fixtureProps({ status: "queued" }).api,
+          getAgentRun: vi.fn().mockRejectedValue(new Error("run missing")),
+        }}
+      />,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("run missing");
   });
 });

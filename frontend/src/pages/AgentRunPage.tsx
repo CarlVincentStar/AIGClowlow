@@ -8,12 +8,8 @@ import { AgentStatusHeader } from "../components/agent/AgentStatusHeader";
 import { AgentTimeline } from "../components/agent/AgentTimeline";
 import type { AgentEvent, AgentRunResponse, AgentRunStatus } from "../types";
 
-const TERMINAL = new Set<AgentRunStatus>([
-  "completed",
-  "completed_with_errors",
-  "cancelled",
-  "failed",
-]);
+const COMPLETED = new Set<AgentRunStatus>(["completed", "completed_with_errors"]);
+const ABORTED = new Set<AgentRunStatus>(["cancelled", "failed"]);
 
 export interface AgentRunPageProps {
   runId: string;
@@ -44,6 +40,7 @@ export function AgentRunPage({
 }: AgentRunPageProps) {
   const [run, setRun] = useState<AgentRunResponse | null>(initialRun ?? null);
   const [events, setEvents] = useState<AgentEvent[]>(initialEvents);
+  const [error, setError] = useState<string | null>(null);
   const handedOff = useRef(false);
   const runRef = useRef(run);
   const lastSequence = useRef(initialEvents.reduce((max, event) => Math.max(max, event.sequence), 0));
@@ -56,15 +53,19 @@ export function AgentRunPage({
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      if (!initialRun) {
-        const snapshot = await api.getAgentRun(runId);
-        if (!cancelled) setRun(snapshot);
-      }
-      if (initialEvents.length > 0) return;
-      const page = await api.getAgentEvents(runId, 0);
-      if (!cancelled) {
-        setEvents(page.events);
-        lastSequence.current = page.events.reduce((max, event) => Math.max(max, event.sequence), 0);
+      try {
+        if (!initialRun) {
+          const snapshot = await api.getAgentRun(runId);
+          if (!cancelled) setRun(snapshot);
+        }
+        if (initialEvents.length > 0) return;
+        const page = await api.getAgentEvents(runId, 0);
+        if (!cancelled) {
+          setEvents(page.events);
+          lastSequence.current = page.events.reduce((max, event) => Math.max(max, event.sequence), 0);
+        }
+      } catch (cause) {
+        if (!cancelled) setError(cause instanceof Error ? cause.message : "加载任务失败");
       }
     })();
     return () => {
@@ -90,30 +91,65 @@ export function AgentRunPage({
   }, [api, runId, subscribe]);
 
   useEffect(() => {
-    if (!run || handedOff.current || !TERMINAL.has(run.status)) return;
-    handedOff.current = true;
-    onDone();
-  }, [onDone, run]);
+    if (!run || handedOff.current) return;
+    if (COMPLETED.has(run.status)) {
+      handedOff.current = true;
+      onDone();
+      return;
+    }
+    if (ABORTED.has(run.status)) {
+      handedOff.current = true;
+      onCancel?.();
+    }
+  }, [onCancel, onDone, run]);
 
   async function pause() {
-    setRun(await api.pauseAgentRun(runId));
-    document.getElementById("agent-status-heading")?.focus();
+    try {
+      setError(null);
+      setRun(await api.pauseAgentRun(runId));
+      document.getElementById("agent-status-heading")?.focus();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "暂停失败");
+    }
   }
 
   async function resume() {
-    setRun(await api.resumeAgentRun(runId));
-    document.getElementById("agent-status-heading")?.focus();
+    try {
+      setError(null);
+      setRun(await api.resumeAgentRun(runId));
+      document.getElementById("agent-status-heading")?.focus();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "继续失败");
+    }
   }
 
   async function cancel() {
     if (!window.confirm("确定取消这次智能体运行？")) return;
-    setRun(await api.cancelAgentRun(runId));
-    onCancel?.();
+    try {
+      setError(null);
+      setRun(await api.cancelAgentRun(runId));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "取消失败");
+    }
   }
 
   async function resolve(resolution: string) {
     if (!run?.open_checkpoint) return;
-    setRun(await api.resolveAgentCheckpoint(runId, run.open_checkpoint.checkpoint_id, resolution));
+    try {
+      setError(null);
+      setRun(await api.resolveAgentCheckpoint(runId, run.open_checkpoint.checkpoint_id, resolution));
+      document.getElementById("agent-status-heading")?.focus();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "确认失败");
+    }
+  }
+
+  if (error && !run) {
+    return (
+      <p role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
+        {error}
+      </p>
+    );
   }
 
   if (!run) {
@@ -121,20 +157,34 @@ export function AgentRunPage({
   }
 
   return (
-    <main aria-labelledby="agent-run-title" className="space-y-4 lg:grid lg:grid-cols-[18rem_1fr] lg:gap-5 lg:space-y-0">
+    <main aria-labelledby="agent-run-title" className="flex flex-col gap-4 lg:grid lg:grid-cols-[18rem_1fr]">
       <h1 id="agent-run-title" className="text-lg font-semibold text-slate-900 lg:col-span-2">
-        智能体任务驾驶舱
+        改写任务执行
       </h1>
-      <aside className="space-y-4 lg:sticky lg:top-24 lg:self-start">
-        <AgentStatusHeader run={run} onPause={() => void pause()} onResume={() => void resume()} onCancel={() => void cancel()} />
-        <AgentBudgetPanel budget={run.budget} usage={run.usage} />
-      </aside>
-      <section className="space-y-4">
-        {run.open_checkpoint && (
+      {error && (
+        <p role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700 lg:col-span-2">
+          {error}
+        </p>
+      )}
+      <div className="order-1">
+        <AgentStatusHeader
+          run={run}
+          onPause={() => void pause()}
+          onResume={() => void resume()}
+          onCancel={() => void cancel()}
+        />
+      </div>
+      {run.open_checkpoint && (
+        <div className="order-2">
           <AgentCheckpointPanel checkpoint={run.open_checkpoint} onResolve={(value) => void resolve(value)} />
-        )}
+        </div>
+      )}
+      <div className="order-3">
+        <AgentBudgetPanel budget={run.budget} usage={run.usage} />
+      </div>
+      <div className="order-4">
         <AgentTimeline events={events} />
-      </section>
+      </div>
     </main>
   );
 }

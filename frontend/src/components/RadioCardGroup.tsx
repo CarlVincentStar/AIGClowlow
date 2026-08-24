@@ -41,7 +41,7 @@ export function RadioCardGroup<T extends string>({
   return (
     <fieldset onKeyDown={handleArrowKey}>
       <legend className="text-xs font-medium text-slate-600">{legend}</legend>
-      <div role="radiogroup" aria-label={legend} className={className} onKeyDown={handleArrowKey}>
+      <div role="radiogroup" aria-label={legend} className={className}>
         {options.map((option) => {
           const selected = value === option.value;
           return (

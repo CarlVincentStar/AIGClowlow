@@ -24,6 +24,7 @@ describe("RadioCardGroup", () => {
     const standard = screen.getByRole("radio", { name: /标准/ });
     expect(standard).toBeChecked();
     fireEvent.keyDown(standard, { key: "ArrowLeft" });
+    expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith("light");
   });
 });
